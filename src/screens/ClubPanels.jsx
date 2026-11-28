@@ -289,7 +289,7 @@ export function ClubMatchControls({ tournament, clubs, teams, players, matches, 
           !window.confirm("A club schedule has already been generated. Generate another full set of meetings?")) return;
       gen = generateClubSchedule({
         clubs: models, matchType: tournament.match_type, matchesPerMeeting: Number(perMeeting) || 1,
-        cycles: Number(cycles) || 1, hist, firstSlot,
+        cycles: Number(cycles) || 1, maxConcurrent: courts.length > 0 ? courts.length : Infinity, hist, firstSlot,
         firstMeetingNo: nextMeetingNo(matches.map((m) => m.meeting_key)),
       });
     } else {

@@ -71,13 +71,14 @@ export function clubCanField(club, matchType) {
 //    game while someone sits on fewer), and among those the partnering
 //    avoids repeats, then prefers opponents they've faced least.
 // Returns { teamId: id | null, players: [pid, ...] }.
-export function pickClubSide({ club, matchType, hist, oppClubId, rng = Math.random }) {
+export function pickClubSide({ club, matchType, hist, oppClubId, rng = Math.random, busy = null }) {
   const k = sideSize(matchType);
   if (club.mode === "fixed") {
     let best = null;
     let bestCost = Infinity;
     for (const pair of club.pairs) {
       if (pair.players.length < k) continue;
+      if (busy && pair.players.some((p) => busy.has(p))) continue;
       const games = hist.games[pair.players[0]] || 0;
       const cost = games * 1000 + get(hist.pairVsClub, `${pair.teamId}|${oppClubId}`) * 10 + rng();
       if (cost < bestCost) { bestCost = cost; best = pair; }
@@ -87,7 +88,7 @@ export function pickClubSide({ club, matchType, hist, oppClubId, rng = Math.rand
 
   const games = (p) => hist.games[p] || 0;
   const vs = (p) => get(hist.playerVsClub, `${p}|${oppClubId}`);
-  const sorted = [...club.players].sort((a, b) => games(a) - games(b));
+  const sorted = club.players.filter((p) => !busy || !busy.has(p)).sort((a, b) => games(a) - games(b));
   if (sorted.length < k) return null;
 
   if (k === 1) {
@@ -186,7 +187,7 @@ function makeTeamInfo(side, clubId, tmpId) {
 // match of every meeting shares one time-slot (clubs sit in only one meeting
 // per club-round, so no one is double-booked).
 // Returns { matches: [{ slot, index, clubAId, clubBId, sideA, sideB, meetingKey }], error? }.
-export function generateClubSchedule({ clubs, matchType, matchesPerMeeting, cycles = 1, hist, firstSlot = 1, firstMeetingNo = 1, rng = Math.random }) {
+export function generateClubSchedule({ clubs, matchType, matchesPerMeeting, cycles = 1, maxConcurrent = Infinity, hist, firstSlot = 1, firstMeetingNo = 1, rng = Math.random }) {
   const byId = Object.fromEntries(clubs.map((c) => [c.id, c]));
   const unready = clubs.find((c) => !clubCanField(c, matchType));
   if (clubs.length < 2) return { matches: [], error: "Add at least two clubs first." };
@@ -197,20 +198,36 @@ export function generateClubSchedule({ clubs, matchType, matchesPerMeeting, cycl
   let slot = firstSlot;
   let meetingNo = firstMeetingNo;
   const K = Math.max(1, Math.floor(matchesPerMeeting) || 1);
+  // With no courts configured, keep slots to one match per pair of clubs.
+  const cap = Number.isFinite(maxConcurrent) ? Math.max(1, maxConcurrent) : Math.max(1, Math.floor(clubs.length / 2));
   for (let cycle = 0; cycle < Math.max(1, cycles); cycle++) {
     for (const round of baseRounds) {
-      const meetings = round.map(([a, b]) => ({ a, b, key: `S${meetingNo++}:${clubPairKey(a, b)}`, idx: 0 }));
-      for (let j = 0; j < K; j++) {
-        meetings.forEach((mt, i) => {
-          const A = byId[mt.a];
-          const B = byId[mt.b];
-          const sideA = pickClubSide({ club: A, matchType, hist, oppClubId: B.id, rng });
-          const sideB = pickClubSide({ club: B, matchType, hist, oppClubId: A.id, rng });
-          recordClubMatch(hist, makeTeamInfo(sideA, A.id, `tmpA${slot}-${i}`), makeTeamInfo(sideB, B.id, `tmpB${slot}-${i}`));
-          out.push({ slot, index: i, clubAId: A.id, clubBId: B.id, sideA, sideB, meetingKey: mt.key });
-        });
-        slot += 1;
+      const meetings = round.map(([a, b]) => ({ a, b, key: `S${meetingNo++}:${clubPairKey(a, b)}` }));
+      // j-major order: every meeting's 1st match, then every 2nd, ... Matches
+      // share a time-slot while the players are all different and courts allow.
+      const tasks = [];
+      for (let j = 0; j < K; j++) meetings.forEach((mt) => tasks.push(mt));
+      let used = new Set();
+      let inSlot = 0;
+      const tryPick = (A, B) => {
+        const sideA = pickClubSide({ club: A, matchType, hist, oppClubId: B.id, rng, busy: used });
+        const sideB = pickClubSide({ club: B, matchType, hist, oppClubId: A.id, rng, busy: used });
+        return sideA && sideB ? { sideA, sideB } : null;
+      };
+      for (const mt of tasks) {
+        const A = byId[mt.a];
+        const B = byId[mt.b];
+        let sides = inSlot < cap ? tryPick(A, B) : null;
+        if (!sides) {
+          slot += 1; used = new Set(); inSlot = 0;
+          sides = tryPick(A, B);
+        }
+        recordClubMatch(hist, makeTeamInfo(sides.sideA, A.id, `tmpA${slot}-${inSlot}`), makeTeamInfo(sides.sideB, B.id, `tmpB${slot}-${inSlot}`));
+        out.push({ slot, index: inSlot, clubAId: A.id, clubBId: B.id, sideA: sides.sideA, sideB: sides.sideB, meetingKey: mt.key });
+        sides.sideA.players.concat(sides.sideB.players).forEach((pl) => used.add(pl));
+        inSlot += 1;
       }
+      slot += 1; // next club-round starts a fresh time-slot
     }
   }
   return { matches: out };
@@ -218,8 +235,9 @@ export function generateClubSchedule({ clubs, matchType, matchesPerMeeting, cycl
 
 // ON-DEMAND: creates exactly `count` matches, always choosing the pair of
 // clubs that has met least so far (so every club faces every other club about
-// equally). A slot holds at most floor(clubs/2) matches (no club twice) and at
-// most `maxConcurrent` (court count). All matches between the same two clubs
+// equally). A slot holds at
+// most `maxConcurrent` (court count). A club may play several matches in one
+// slot as long as every player is different. All matches between the same two clubs
 // belong to one ongoing "series" (meeting key D:<pair>).
 export function generateClubOnDemand({ clubs, matchType, count, maxConcurrent = Infinity, hist, firstSlot = 1, rng = Math.random }) {
   if (clubs.length < 2) return { matches: [], error: "Add at least two clubs first." };
@@ -229,34 +247,38 @@ export function generateClubOnDemand({ clubs, matchType, count, maxConcurrent = 
   const out = [];
   let remaining = Math.max(0, Math.floor(count) || 0);
   let slot = firstSlot;
-  const cap = Math.max(1, Math.min(Math.floor(clubs.length / 2), maxConcurrent));
+  // With no courts configured, keep slots to one match per pair of clubs.
+  const cap = Number.isFinite(maxConcurrent) ? Math.max(1, maxConcurrent) : Math.max(1, Math.floor(clubs.length / 2));
   const allPairs = [];
   for (let i = 0; i < clubs.length; i++) for (let j = i + 1; j < clubs.length; j++) allPairs.push([clubs[i], clubs[j]]);
 
   while (remaining > 0) {
-    const used = new Set();
+    const used = new Set(); // players already playing in this time-slot
     let inSlot = 0;
     while (inSlot < cap && remaining > 0) {
-      let best = null;
-      let bestCost = Infinity;
-      for (const [A, B] of allPairs) {
-        if (used.has(A.id) || used.has(B.id)) continue;
-        const cost =
-          get(hist.clubPair, clubPairKey(A.id, B.id)) * 1000 +
-          (get(hist.clubMatches, A.id) + get(hist.clubMatches, B.id)) * 10 +
-          rng();
-        if (cost < bestCost) { bestCost = cost; best = [A, B]; }
+      // Least-met pair of clubs first; fall back to the next if a club has no
+      // free players left this slot.
+      const ranked = allPairs
+        .map(([A, B]) => ({
+          A, B,
+          cost: get(hist.clubPair, clubPairKey(A.id, B.id)) * 1000 + (get(hist.clubMatches, A.id) + get(hist.clubMatches, B.id)) * 10 + rng(),
+        }))
+        .sort((x, y) => x.cost - y.cost);
+      let made = null;
+      for (const { A, B } of ranked) {
+        const sideA = pickClubSide({ club: A, matchType, hist, oppClubId: B.id, rng, busy: used });
+        const sideB = pickClubSide({ club: B, matchType, hist, oppClubId: A.id, rng, busy: used });
+        if (sideA && sideB) { made = { A, B, sideA, sideB }; break; }
       }
-      if (!best) break;
-      const [A, B] = best;
-      const sideA = pickClubSide({ club: A, matchType, hist, oppClubId: B.id, rng });
-      const sideB = pickClubSide({ club: B, matchType, hist, oppClubId: A.id, rng });
+      if (!made) break;
+      const { A, B, sideA, sideB } = made;
       recordClubMatch(hist, makeTeamInfo(sideA, A.id, `tmpA${slot}-${inSlot}`), makeTeamInfo(sideB, B.id, `tmpB${slot}-${inSlot}`));
       out.push({ slot, index: inSlot, clubAId: A.id, clubBId: B.id, sideA, sideB, meetingKey: `D:${clubPairKey(A.id, B.id)}` });
-      used.add(A.id); used.add(B.id);
+      sideA.players.concat(sideB.players).forEach((pl) => used.add(pl));
       inSlot += 1;
       remaining -= 1;
     }
+    if (inSlot === 0) break; // nobody can field a match — never loop forever
     slot += 1;
   }
   return { matches: out };
