@@ -662,13 +662,45 @@ function pickClubSide({ club, matchType, hist, oppClubId, rng = Math.random }) {
     const pool = sorted.slice(1).filter((p) => games(p) === nextG);
     candidatePairs = pool.map((p) => [must, p]);
   }
+  // Look ahead: after this pair plays, the others still at the same game count
+  // must be pairable without repeats too — otherwise the LAST pair of a round
+  // is forced into a repeat. Exact search for groups up to 14 players.
+  const group = atMin.length >= 2 ? atMin : [];
+  const lookahead = group.length >= 3 && group.length <= 14 ? makeRestCost(group, hist) : null;
   let best = candidatePairs[0];
   let bestCost = Infinity;
   for (const [a, b] of candidatePairs) {
-    const cost = get(hist.partners, clubPairKey(a, b)) * 1000 + (vs(a) + vs(b)) * 5 + rng();
+    const cost =
+      get(hist.partners, clubPairKey(a, b)) * 1000 +
+      (lookahead ? lookahead(a, b) * 1000 : 0) +
+      (vs(a) + vs(b)) * 5 + rng();
     if (cost < bestCost) { bestCost = cost; best = [a, b]; }
   }
   return { teamId: null, players: best };
+}
+
+// Returns rest(a, b): the fewest repeat-partner pairings needed to pair up
+// everyone else in `group` (one person may be left over if the rest is odd).
+function makeRestCost(group, hist) {
+  const n = group.length;
+  const pc = group.map((x) => group.map((y) => (x === y ? 0 : get(hist.partners, clubPairKey(x, y)))));
+  const memo = new Map();
+  const popcount = (m) => { let c = 0; while (m) { c += m & 1; m >>= 1; } return c; };
+  function f(mask) {
+    if (mask === 0) return 0;
+    if (memo.has(mask)) return memo.get(mask);
+    let i = 0;
+    while (!((mask >> i) & 1)) i++;
+    const without = mask & ~(1 << i);
+    let best = popcount(mask) % 2 === 1 ? f(without) : Infinity; // leave i out (odd only)
+    for (let j = i + 1; j < n; j++) {
+      if ((without >> j) & 1) best = Math.min(best, pc[i][j] + f(without & ~(1 << j)));
+    }
+    memo.set(mask, best);
+    return best;
+  }
+  const full = (1 << n) - 1;
+  return (a, b) => f(full & ~(1 << group.indexOf(a)) & ~(1 << group.indexOf(b)));
 }
 
 // Round-robin of the clubs themselves (circle method). Returns an array of
