@@ -182,55 +182,84 @@ function makeTeamInfo(side, clubId, tmpId) {
   return { id: side.teamId || tmpId, clubId, players: side.players };
 }
 
-// FIXED CLUB SCHEDULE: every club plays every other club, `matchesPerMeeting`
-// matches per meeting, repeated `cycles` times. Within a club-round, the j-th
-// match of every meeting shares one time-slot (clubs sit in only one meeting
-// per club-round, so no one is double-booked).
-// Returns { matches: [{ slot, index, clubAId, clubBId, sideA, sideB, meetingKey }], error? }.
-export function generateClubSchedule({ clubs, matchType, matchesPerMeeting, cycles = 1, maxConcurrent = Infinity, hist, firstSlot = 1, firstMeetingNo = 1, rng = Math.random }) {
-  const byId = Object.fromEntries(clubs.map((c) => [c.id, c]));
-  const unready = clubs.find((c) => !clubCanField(c, matchType));
+// FULL CLUB SCHEDULE: keeps going, round after round, until every possible
+// rotating pair has been played in every rotating club — i.e. each player has
+// partnered every clubmate at least once. One round = every club meets every
+// other club once (so all clubs meet equally often), and the schedule only ever
+// stops at the end of a round. With no rotating clubs (all fixed pairs) it runs
+// until the biggest club has used each of its pairs once per opposing club.
+// Matches between the same two clubs form ONE meeting (S<n>:<pair>), decided by
+// whoever wins more of them.
+// Returns { matches, rounds, error? }.
+export function generateClubSchedule({ clubs, matchType, maxConcurrent = Infinity, hist, firstSlot = 1, firstMeetingNo = 1, rng = Math.random }) {
   if (clubs.length < 2) return { matches: [], error: "Add at least two clubs first." };
+  const unready = clubs.find((c) => !clubCanField(c, matchType));
   if (unready) return { matches: [], error: `${unready.name} doesn't have enough ${unready.mode === "fixed" ? "pairs" : "players"} to field a match.` };
 
-  const baseRounds = planClubRounds(clubs.map((c) => c.id));
-  const out = [];
-  let slot = firstSlot;
-  let meetingNo = firstMeetingNo;
-  const K = Math.max(1, Math.floor(matchesPerMeeting) || 1);
-  // With no courts configured, keep slots to one match per pair of clubs.
-  const cap = Number.isFinite(maxConcurrent) ? Math.max(1, maxConcurrent) : Math.max(1, Math.floor(clubs.length / 2));
-  for (let cycle = 0; cycle < Math.max(1, cycles); cycle++) {
-    for (const round of baseRounds) {
-      const meetings = round.map(([a, b]) => ({ a, b, key: `S${meetingNo++}:${clubPairKey(a, b)}` }));
-      // j-major order: every meeting's 1st match, then every 2nd, ... Matches
-      // share a time-slot while the players are all different and courts allow.
-      const tasks = [];
-      for (let j = 0; j < K; j++) meetings.forEach((mt) => tasks.push(mt));
-      let used = new Set();
-      let inSlot = 0;
-      const tryPick = (A, B) => {
-        const sideA = pickClubSide({ club: A, matchType, hist, oppClubId: B.id, rng, busy: used });
-        const sideB = pickClubSide({ club: B, matchType, hist, oppClubId: A.id, rng, busy: used });
-        return sideA && sideB ? { sideA, sideB } : null;
-      };
-      for (const mt of tasks) {
-        const A = byId[mt.a];
-        const B = byId[mt.b];
-        let sides = inSlot < cap ? tryPick(A, B) : null;
-        if (!sides) {
-          slot += 1; used = new Set(); inSlot = 0;
-          sides = tryPick(A, B);
-        }
-        recordClubMatch(hist, makeTeamInfo(sides.sideA, A.id, `tmpA${slot}-${inSlot}`), makeTeamInfo(sides.sideB, B.id, `tmpB${slot}-${inSlot}`));
-        out.push({ slot, index: inSlot, clubAId: A.id, clubBId: B.id, sideA: sides.sideA, sideB: sides.sideB, meetingKey: mt.key });
-        sides.sideA.players.concat(sides.sideB.players).forEach((pl) => used.add(pl));
-        inSlot += 1;
-      }
-      slot += 1; // next club-round starts a fresh time-slot
+  const perRound = (clubs.length * (clubs.length - 1)) / 2;
+  const doubles = matchType === "doubles";
+  const rotating = clubs.filter((c) => c.mode === "rotating");
+  const biggest = Math.max(1, ...clubs.map((c) => (c.mode === "fixed" ? c.pairs.length : c.players.length)));
+  const partnersCoveredIn = (h) =>
+    rotating.every((c) => {
+      for (let i = 0; i < c.players.length; i++)
+        for (let j = i + 1; j < c.players.length; j++)
+          if (!get(h.partners, clubPairKey(c.players[i], c.players[j]))) return false;
+      return true;
+    });
+  const maxRounds = biggest * biggest + 10; // safety net only
+  const doneWith = (h, n) => {
+    if (n % perRound !== 0) return false;
+    const rounds = n / perRound;
+    if (rounds >= maxRounds) return true;
+    if (doubles && rotating.length > 0) return partnersCoveredIn(h);
+    return rounds >= biggest; // singles / all-fixed: everyone plays everyone's club `biggest` times
+  };
+  // Fewest rounds that could possibly cover every rotating pair: each match
+  // uses one pair per club per round, so the club with the most pairs sets it.
+  const minRounds = (h) => {
+    if (!(doubles && rotating.length > 0)) return biggest;
+    let most = 0;
+    for (const c of rotating) {
+      let missing = 0;
+      for (let i = 0; i < c.players.length; i++)
+        for (let j = i + 1; j < c.players.length; j++)
+          if (!get(h.partners, clubPairKey(c.players[i], c.players[j]))) missing++;
+      // a club plays (clubs-1) matches each round, covering (clubs-1) pairs
+      most = Math.max(most, missing / (clubs.length - 1));
     }
+    return Math.max(1, Math.ceil(most));
+  };
+
+  // Greedy pairing can strand the last few partner combinations and force
+  // extra rounds, so try several shuffles and keep the shortest schedule.
+  const cloneHist = (h) => ({
+    games: { ...h.games }, partners: new Map(h.partners), playerVsClub: new Map(h.playerVsClub),
+    pairVsClub: new Map(h.pairVsClub), clubPair: new Map(h.clubPair), clubMatches: new Map(h.clubMatches),
+  });
+  const minRoundsAtStart = minRounds(hist);
+  let gen = null;
+  let bestHist = null;
+  for (let attempt = 0; attempt < 40; attempt++) {
+    const trial = cloneHist(hist);
+    // `done` reads the history it is generating into, so rebind per attempt.
+    const g = generateClubOnDemand({
+      clubs, matchType, count: perRound * maxRounds, maxConcurrent, hist: trial, firstSlot, rng,
+      stopWhen: (n) => doneWith(trial, n),
+    });
+    if (g.error) return g;
+    if (!gen || g.matches.length < gen.matches.length) { gen = g; bestHist = trial; }
+    if (gen.matches.length === perRound * minRoundsAtStart) break; // can't do better
   }
-  return { matches: out };
+  Object.assign(hist, bestHist);
+
+  const meetingNoByPair = new Map();
+  const matches = gen.matches.map((m) => {
+    const key = clubPairKey(m.clubAId, m.clubBId);
+    if (!meetingNoByPair.has(key)) meetingNoByPair.set(key, firstMeetingNo + meetingNoByPair.size);
+    return { ...m, meetingKey: `S${meetingNoByPair.get(key)}:${key}` };
+  });
+  return { matches, rounds: matches.length / perRound };
 }
 
 // ON-DEMAND: creates exactly `count` matches, always choosing the pair of
@@ -239,7 +268,7 @@ export function generateClubSchedule({ clubs, matchType, matchesPerMeeting, cycl
 // most `maxConcurrent` (court count). A club may play several matches in one
 // slot as long as every player is different. All matches between the same two clubs
 // belong to one ongoing "series" (meeting key D:<pair>).
-export function generateClubOnDemand({ clubs, matchType, count, maxConcurrent = Infinity, hist, firstSlot = 1, rng = Math.random }) {
+export function generateClubOnDemand({ clubs, matchType, count, maxConcurrent = Infinity, hist, firstSlot = 1, rng = Math.random, stopWhen = null }) {
   if (clubs.length < 2) return { matches: [], error: "Add at least two clubs first." };
   const unready = clubs.find((c) => !clubCanField(c, matchType));
   if (unready) return { matches: [], error: `${unready.name} doesn't have enough ${unready.mode === "fixed" ? "pairs" : "players"} to field a match.` };
@@ -277,6 +306,7 @@ export function generateClubOnDemand({ clubs, matchType, count, maxConcurrent = 
       sideA.players.concat(sideB.players).forEach((pl) => used.add(pl));
       inSlot += 1;
       remaining -= 1;
+      if (stopWhen && stopWhen(out.length)) { remaining = 0; break; }
     }
     if (inSlot === 0) break; // nobody can field a match — never loop forever
     slot += 1;

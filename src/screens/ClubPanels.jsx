@@ -215,8 +215,6 @@ export function ClubsPanel({ tournament, clubs, teams, players, matches, isHost,
 // ============================================================
 export function ClubMatchControls({ tournament, clubs, teams, players, matches, courts, isHost, loadAll, assignCourts, lastBatch, setLastBatch }) {
   const [count, setCount] = useState(1);
-  const [perMeeting, setPerMeeting] = useState(3);
-  const [cycles, setCycles] = useState(1);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [showSchedule, setShowSchedule] = useState(false);
@@ -288,8 +286,8 @@ export function ClubMatchControls({ tournament, clubs, teams, players, matches, 
       if (matches.some((m) => (m.meeting_key || "").startsWith("S")) &&
           !window.confirm("A club schedule has already been generated. Generate another full set of meetings?")) return;
       gen = generateClubSchedule({
-        clubs: models, matchType: tournament.match_type, matchesPerMeeting: Number(perMeeting) || 1,
-        cycles: Number(cycles) || 1, maxConcurrent: courts.length > 0 ? courts.length : Infinity, hist, firstSlot,
+        clubs: models, matchType: tournament.match_type,
+        maxConcurrent: courts.length > 0 ? courts.length : Infinity, hist, firstSlot,
         firstMeetingNo: nextMeetingNo(matches.map((m) => m.meeting_key)),
       });
     } else {
@@ -351,13 +349,9 @@ export function ClubMatchControls({ tournament, clubs, teams, players, matches, 
           </button>
           {showSchedule && (
             <div className="card" style={{ marginBottom: 8 }}>
-              <div className="field-label">Matches per meeting</div>
-              <input className="solid-input" type="number" min="1" value={perMeeting} onChange={(e) => setPerMeeting(e.target.value)} />
-              <div className="field-label" style={{ marginTop: 10 }}>Times each club faces every other club</div>
-              <input className="solid-input" type="number" min="1" value={cycles} onChange={(e) => setCycles(e.target.value)} />
-              <div className="helper-text">
-                {clubs.length} clubs × {Number(perMeeting) || 1} match{(Number(perMeeting) || 1) !== 1 ? "es" : ""} →{" "}
-                {((clubs.length * (clubs.length - 1)) / 2) * (Number(perMeeting) || 1) * (Number(cycles) || 1)} matches in all.
+              <div className="field-label" style={{ marginTop: 0 }}>Full club schedule</div>
+              <div className="helper-text" style={{ marginTop: 0 }}>
+                Generates every match automatically, round after round (each club plays every other club once per round), until every possible partner pair in each rotating club has been played. All matches between two clubs count as one meeting.
               </div>
               <button className="btn btn-primary btn-block" disabled={busy} onClick={() => run("schedule")}>
                 {busy ? "Generating..." : "Generate club schedule"}
