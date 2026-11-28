@@ -27,6 +27,7 @@ export function buildClubHistory(matches, teamsById) {
     partners: new Map(),
     playerVsClub: new Map(),
     pairVsClub: new Map(),
+    teamVsTeam: new Map(),
     clubPair: new Map(),
     clubMatches: new Map(),
   };
@@ -51,6 +52,7 @@ export function recordClubMatch(hist, t1, t2) {
     if (a.id) inc(hist.pairVsClub, `${a.id}|${b.clubId}`);
     inc(hist.clubMatches, a.clubId);
   }
+  if (t1.id && t2.id) inc(hist.teamVsTeam, clubPairKey(t1.id, t2.id));
   inc(hist.clubPair, clubPairKey(t1.clubId, t2.clubId));
 }
 
@@ -155,6 +157,37 @@ function makeRestCost(group, hist) {
   return (a, b) => f(full & ~(1 << group.indexOf(a)) & ~(1 << group.indexOf(b)));
 }
 
+// Picks both sides of one match. Two fixed-pair clubs choose TOGETHER: the
+// least-played pairs first, and among those the pairs that have met least — so
+// every pair works its way through every opposing pair. Otherwise each side is
+// picked independently. Returns { sideA, sideB } or null if either can't field.
+export function pickMatchup({ A, B, matchType, hist, rng = Math.random, busy = null }) {
+  const k = sideSize(matchType);
+  if (A.mode === "fixed" && B.mode === "fixed") {
+    const free = (c) => c.pairs.filter((p) => p.players.length >= k && !(busy && p.players.some((x) => busy.has(x))));
+    const fa = free(A);
+    const fb = free(B);
+    let best = null;
+    let bestCost = Infinity;
+    for (const pa of fa) {
+      for (const pb of fb) {
+        const cost =
+          ((hist.games[pa.players[0]] || 0) + (hist.games[pb.players[0]] || 0)) * 1000 +
+          get(hist.teamVsTeam, clubPairKey(pa.teamId, pb.teamId)) * 10 + rng();
+        if (cost < bestCost) { bestCost = cost; best = [pa, pb]; }
+      }
+    }
+    if (!best) return null;
+    return {
+      sideA: { teamId: best[0].teamId, players: best[0].players.slice(0, k) },
+      sideB: { teamId: best[1].teamId, players: best[1].players.slice(0, k) },
+    };
+  }
+  const sideA = pickClubSide({ club: A, matchType, hist, oppClubId: B.id, rng, busy });
+  const sideB = pickClubSide({ club: B, matchType, hist, oppClubId: A.id, rng, busy });
+  return sideA && sideB ? { sideA, sideB } : null;
+}
+
 // Round-robin of the clubs themselves (circle method). Returns an array of
 // club-rounds, each an array of [clubIdA, clubIdB]; with an odd number of
 // clubs one club sits out each round.
@@ -183,8 +216,9 @@ function makeTeamInfo(side, clubId, tmpId) {
 }
 
 // FULL CLUB SCHEDULE: keeps going, round after round, until every possible
-// rotating pair has been played in every rotating club — i.e. each player has
-// partnered every clubmate at least once. One round = every club meets every
+// rotating pair has been played in every rotating club (each player has
+// partnered every clubmate) AND every fixed pair has faced every pair of every
+// other fixed club. One round = every club meets every
 // other club once (so all clubs meet equally often), and the schedule only ever
 // stops at the end of a round. With no rotating clubs (all fixed pairs) it runs
 // until the biggest club has used each of its pairs once per opposing club.
@@ -207,19 +241,42 @@ export function generateClubSchedule({ clubs, matchType, maxConcurrent = Infinit
           if (!get(h.partners, clubPairKey(c.players[i], c.players[j]))) return false;
       return true;
     });
+  const fixedClubs = clubs.filter((c) => c.mode === "fixed");
+  const fixedMissing = (h) => {
+    let missing = 0;
+    for (let i = 0; i < fixedClubs.length; i++)
+      for (let j = i + 1; j < fixedClubs.length; j++)
+        for (const pa of fixedClubs[i].pairs)
+          for (const pb of fixedClubs[j].pairs)
+            if (!get(h.teamVsTeam, clubPairKey(pa.teamId, pb.teamId))) missing++;
+    return missing;
+  };
   const maxRounds = biggest * biggest + 10; // safety net only
   const doneWith = (h, n) => {
     if (n % perRound !== 0) return false;
     const rounds = n / perRound;
     if (rounds >= maxRounds) return true;
-    if (doubles && rotating.length > 0) return partnersCoveredIn(h);
-    return rounds >= biggest; // singles / all-fixed: everyone plays everyone's club `biggest` times
+    const needPartners = doubles && rotating.length > 0;
+    const needFixed = fixedClubs.length >= 2;
+    if (needPartners || needFixed) return (!needPartners || partnersCoveredIn(h)) && (!needFixed || fixedMissing(h) === 0);
+    return rounds >= biggest; // singles with rotating clubs: everyone plays everyone's club `biggest` times
   };
   // Fewest rounds that could possibly cover every rotating pair: each match
   // uses one pair per club per round, so the club with the most pairs sets it.
   const minRounds = (h) => {
-    if (!(doubles && rotating.length > 0)) return biggest;
+    if (!(doubles && rotating.length > 0) && fixedClubs.length < 2) return biggest;
     let most = 0;
+    // each round gives every club pair one match, so the club pair with the most
+    // unmet pair-vs-pair meetings sets a floor
+    if (fixedClubs.length >= 2) {
+      for (let i = 0; i < fixedClubs.length; i++)
+        for (let j = i + 1; j < fixedClubs.length; j++) {
+          let miss = 0;
+          for (const pa of fixedClubs[i].pairs) for (const pb of fixedClubs[j].pairs) if (!get(h.teamVsTeam, clubPairKey(pa.teamId, pb.teamId))) miss++;
+          most = Math.max(most, miss);
+        }
+    }
+    if (!(doubles && rotating.length > 0)) return Math.max(1, most);
     for (const c of rotating) {
       let missing = 0;
       for (let i = 0; i < c.players.length; i++)
@@ -235,7 +292,7 @@ export function generateClubSchedule({ clubs, matchType, maxConcurrent = Infinit
   // extra rounds, so try several shuffles and keep the shortest schedule.
   const cloneHist = (h) => ({
     games: { ...h.games }, partners: new Map(h.partners), playerVsClub: new Map(h.playerVsClub),
-    pairVsClub: new Map(h.pairVsClub), clubPair: new Map(h.clubPair), clubMatches: new Map(h.clubMatches),
+    pairVsClub: new Map(h.pairVsClub), teamVsTeam: new Map(h.teamVsTeam), clubPair: new Map(h.clubPair), clubMatches: new Map(h.clubMatches),
   });
   const minRoundsAtStart = minRounds(hist);
   let gen = null;
@@ -295,9 +352,8 @@ export function generateClubOnDemand({ clubs, matchType, count, maxConcurrent = 
         .sort((x, y) => x.cost - y.cost);
       let made = null;
       for (const { A, B } of ranked) {
-        const sideA = pickClubSide({ club: A, matchType, hist, oppClubId: B.id, rng, busy: used });
-        const sideB = pickClubSide({ club: B, matchType, hist, oppClubId: A.id, rng, busy: used });
-        if (sideA && sideB) { made = { A, B, sideA, sideB }; break; }
+        const sides = pickMatchup({ A, B, matchType, hist, rng, busy: used });
+        if (sides) { made = { A, B, sideA: sides.sideA, sideB: sides.sideB }; break; }
       }
       if (!made) break;
       const { A, B, sideA, sideB } = made;

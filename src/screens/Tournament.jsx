@@ -283,6 +283,13 @@ export default function Tournament({ session }) {
     await loadAll();
   }
 
+  // Hosts decide when a tournament is finished (nothing flips it automatically,
+  // since more matches can always be generated). Reopen puts it back in progress.
+  async function setTournamentStatus(status) {
+    await supabase.from("tournaments").update({ status }).eq("id", tournament.id);
+    await loadAll();
+  }
+
   async function deleteTournament() {
     if (!window.confirm(`Delete "${tournament.name}"? This permanently removes all its teams/players, courts, and match history — this can't be undone.`)) return;
     await supabase.from("tournaments").delete().eq("id", tournament.id);
@@ -1610,6 +1617,18 @@ export default function Tournament({ session }) {
                 <button className="btn btn-primary" style={{ flex: 2, borderRadius: 14 }} type="submit">Save changes</button>
               </div>
 
+
+              {tournament.status !== "setup" && (
+                <button
+                  type="button"
+                  className="btn btn-outline-coral btn-block"
+                  style={{ marginTop: 14 }}
+                  onClick={() => setTournamentStatus(tournament.status === "completed" ? "in_progress" : "completed")}
+                >
+                  {tournament.status === "completed" ? "Reopen tournament" : "Mark tournament as completed"}
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={deleteTournament}
@@ -2181,6 +2200,16 @@ export default function Tournament({ session }) {
                 {tournament.scoring_mode === "winloss" && (
                   <div className="helper-text" style={{ padding: "0 20px" }}>
                     Point differential isn't tracked in winner-only mode.
+                  </div>
+                )}
+                {isHost && tournament.status !== "setup" && (
+                  <div style={{ padding: "18px 20px 6px" }}>
+                    <button
+                      className={tournament.status === "completed" ? "btn btn-outline-coral btn-block" : "btn btn-accent btn-block"}
+                      onClick={() => setTournamentStatus(tournament.status === "completed" ? "in_progress" : "completed")}
+                    >
+                      {tournament.status === "completed" ? "Reopen tournament" : "Mark tournament as completed"}
+                    </button>
                   </div>
                 )}
               </div>
