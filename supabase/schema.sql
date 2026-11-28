@@ -812,3 +812,41 @@ alter table tournament_matches add column loser_next_slot int;
 -- ============================================================
 alter table tournaments add column catch_up_latecomers boolean not null default true;
 alter table tournament_players add column join_baseline int not null default 0;
+
+-- ============================================================
+-- Club vs club competition: two or more clubs play each other. Every
+-- match is one club's side against a DIFFERENT club's side. Each club
+-- either plays with fixed pairs (registered as teams) or rotating
+-- partners (individual roster, fresh pair each match). Clubs can be
+-- scheduled on demand (balanced) or via a fixed club schedule, and are
+-- ranked by match wins or by meetings won (club_rank_by).
+-- RUN THIS WHOLE BLOCK ONCE IN THE SUPABASE SQL EDITOR.
+-- ============================================================
+alter table tournaments drop constraint if exists tournaments_format_check;
+alter table tournaments add constraint tournaments_format_check
+  check (format in ('round_robin', 'single_elim', 'club'));
+
+alter table tournaments add column if not exists club_rank_by text not null default 'matches';
+
+create table if not exists tournament_clubs (
+  id uuid primary key default gen_random_uuid(),
+  tournament_id uuid not null references tournaments(id) on delete cascade,
+  name text not null,
+  partner_mode text not null default 'rotating' check (partner_mode in ('fixed', 'rotating')),
+  created_at timestamptz not null default now()
+);
+
+alter table tournament_clubs enable row level security;
+
+drop policy if exists "tclubs_select_public" on tournament_clubs;
+create policy "tclubs_select_public" on tournament_clubs for select using (true);
+drop policy if exists "tclubs_write_host" on tournament_clubs;
+create policy "tclubs_write_host" on tournament_clubs for all
+  using (exists (select 1 from tournaments t join events e on e.id = t.event_id where t.id = tournament_id and e.host_id = auth.uid()))
+  with check (exists (select 1 from tournaments t join events e on e.id = t.event_id where t.id = tournament_id and e.host_id = auth.uid()));
+
+alter table tournament_teams add column if not exists club_id uuid references tournament_clubs(id) on delete cascade;
+alter table tournament_players add column if not exists club_id uuid references tournament_clubs(id) on delete cascade;
+alter table tournament_matches add column if not exists meeting_key text;
+
+create index if not exists idx_tclubs_tournament on tournament_clubs(tournament_id);

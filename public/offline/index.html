@@ -544,6 +544,347 @@ function computePlayerStandings(players, matches, tById) {
 }
 
 /* ============================================================
+   CLUB VS CLUB — algorithms (same file as the online app's lib/clubs.js)
+============================================================ */
+const Clubs = (function () {
+// ============================================================
+// Club vs club competition — pure algorithms (no database, no UI).
+// This file is shared verbatim with the offline app, so it works on
+// NORMALIZED shapes; each app converts its own records into them:
+//
+//   club   { id, name, mode: 'fixed' | 'rotating',
+//            pairs:   [{ teamId, players: [pid, pid?] }]   // fixed clubs
+//            players: [pid, ...] }                          // rotating clubs (active only)
+//   team   { id, clubId, players: [pid, pid?] }
+//   match  { team1Id, team2Id, status, winnerTeamId, isTie,
+//            score1, score2, meetingKey }
+//
+// Every match is one club's side against a DIFFERENT club's side.
+// ============================================================
+
+const clubPairKey = (a, b) => (String(a) < String(b) ? `${a}|${b}` : `${b}|${a}`);
+
+const inc = (map, key, by = 1) => map.set(key, (map.get(key) || 0) + by);
+const get = (map, key) => map.get(key) || 0;
+
+// Counts everything that already happened so new matches keep rotating
+// fairly: games per player, repeat partners, how often a player/pair has
+// faced each club, and how many matches each pair of clubs has played.
+function buildClubHistory(matches, teamsById) {
+  const hist = {
+    games: {},
+    partners: new Map(),
+    playerVsClub: new Map(),
+    pairVsClub: new Map(),
+    clubPair: new Map(),
+    clubMatches: new Map(),
+  };
+  for (const m of matches) {
+    if (!m.team1Id || !m.team2Id) continue;
+    const t1 = teamsById[m.team1Id];
+    const t2 = teamsById[m.team2Id];
+    if (!t1 || !t2 || !t1.clubId || !t2.clubId) continue;
+    recordClubMatch(hist, t1, t2);
+  }
+  return hist;
+}
+
+// Folds one match (two teams {id, clubId, players}) into the history.
+function recordClubMatch(hist, t1, t2) {
+  for (const [a, b] of [[t1, t2], [t2, t1]]) {
+    if (a.players.length === 2) inc(hist.partners, clubPairKey(a.players[0], a.players[1]));
+    for (const p of a.players) {
+      hist.games[p] = (hist.games[p] || 0) + 1;
+      inc(hist.playerVsClub, `${p}|${b.clubId}`);
+    }
+    if (a.id) inc(hist.pairVsClub, `${a.id}|${b.clubId}`);
+    inc(hist.clubMatches, a.clubId);
+  }
+  inc(hist.clubPair, clubPairKey(t1.clubId, t2.clubId));
+}
+
+// How many players a side needs.
+const sideSize = (matchType) => (matchType === "doubles" ? 2 : 1);
+
+// Can this club field a side at all?
+function clubCanField(club, matchType) {
+  const k = sideSize(matchType);
+  if (club.mode === "fixed") return club.pairs.some((p) => p.players.length >= k);
+  return club.players.length >= k;
+}
+
+// Chooses who represents `club` against `oppClubId`.
+//  - fixed pairs: the pair with the fewest games so far (ties: the one that
+//    has faced that club least).
+//  - rotating: the players with the fewest games play (nobody gets a 2nd
+//    game while someone sits on fewer), and among those the partnering
+//    avoids repeats, then prefers opponents they've faced least.
+// Returns { teamId: id | null, players: [pid, ...] }.
+function pickClubSide({ club, matchType, hist, oppClubId, rng = Math.random }) {
+  const k = sideSize(matchType);
+  if (club.mode === "fixed") {
+    let best = null;
+    let bestCost = Infinity;
+    for (const pair of club.pairs) {
+      if (pair.players.length < k) continue;
+      const games = hist.games[pair.players[0]] || 0;
+      const cost = games * 1000 + get(hist.pairVsClub, `${pair.teamId}|${oppClubId}`) * 10 + rng();
+      if (cost < bestCost) { bestCost = cost; best = pair; }
+    }
+    return best ? { teamId: best.teamId, players: best.players.slice(0, k) } : null;
+  }
+
+  const games = (p) => hist.games[p] || 0;
+  const vs = (p) => get(hist.playerVsClub, `${p}|${oppClubId}`);
+  const sorted = [...club.players].sort((a, b) => games(a) - games(b));
+  if (sorted.length < k) return null;
+
+  if (k === 1) {
+    let best = null;
+    let bestCost = Infinity;
+    const minG = games(sorted[0]);
+    for (const p of sorted) {
+      if (games(p) !== minG) break;
+      const cost = vs(p) * 10 + rng();
+      if (cost < bestCost) { bestCost = cost; best = p; }
+    }
+    return { teamId: null, players: [best] };
+  }
+
+  const minG = games(sorted[0]);
+  const atMin = sorted.filter((p) => games(p) === minG);
+  let candidatePairs = [];
+  if (atMin.length >= 2) {
+    for (let i = 0; i < atMin.length; i++) for (let j = i + 1; j < atMin.length; j++) candidatePairs.push([atMin[i], atMin[j]]);
+  } else {
+    const must = atMin[0];
+    const nextG = games(sorted[1]);
+    const pool = sorted.slice(1).filter((p) => games(p) === nextG);
+    candidatePairs = pool.map((p) => [must, p]);
+  }
+  let best = candidatePairs[0];
+  let bestCost = Infinity;
+  for (const [a, b] of candidatePairs) {
+    const cost = get(hist.partners, clubPairKey(a, b)) * 1000 + (vs(a) + vs(b)) * 5 + rng();
+    if (cost < bestCost) { bestCost = cost; best = [a, b]; }
+  }
+  return { teamId: null, players: best };
+}
+
+// Round-robin of the clubs themselves (circle method). Returns an array of
+// club-rounds, each an array of [clubIdA, clubIdB]; with an odd number of
+// clubs one club sits out each round.
+function planClubRounds(clubIds) {
+  const ids = [...clubIds];
+  if (ids.length < 2) return [];
+  if (ids.length % 2 === 1) ids.push(null);
+  const n = ids.length;
+  const rounds = [];
+  let arr = [...ids];
+  for (let r = 0; r < n - 1; r++) {
+    const round = [];
+    for (let i = 0; i < n / 2; i++) {
+      const a = arr[i];
+      const b = arr[n - 1 - i];
+      if (a != null && b != null) round.push([a, b]);
+    }
+    rounds.push(round);
+    arr = [arr[0], arr[n - 1], ...arr.slice(1, n - 1)];
+  }
+  return rounds;
+}
+
+function makeTeamInfo(side, clubId, tmpId) {
+  return { id: side.teamId || tmpId, clubId, players: side.players };
+}
+
+// FIXED CLUB SCHEDULE: every club plays every other club, `matchesPerMeeting`
+// matches per meeting, repeated `cycles` times. Within a club-round, the j-th
+// match of every meeting shares one time-slot (clubs sit in only one meeting
+// per club-round, so no one is double-booked).
+// Returns { matches: [{ slot, index, clubAId, clubBId, sideA, sideB, meetingKey }], error? }.
+function generateClubSchedule({ clubs, matchType, matchesPerMeeting, cycles = 1, hist, firstSlot = 1, firstMeetingNo = 1, rng = Math.random }) {
+  const byId = Object.fromEntries(clubs.map((c) => [c.id, c]));
+  const unready = clubs.find((c) => !clubCanField(c, matchType));
+  if (clubs.length < 2) return { matches: [], error: "Add at least two clubs first." };
+  if (unready) return { matches: [], error: `${unready.name} doesn't have enough ${unready.mode === "fixed" ? "pairs" : "players"} to field a match.` };
+
+  const baseRounds = planClubRounds(clubs.map((c) => c.id));
+  const out = [];
+  let slot = firstSlot;
+  let meetingNo = firstMeetingNo;
+  const K = Math.max(1, Math.floor(matchesPerMeeting) || 1);
+  for (let cycle = 0; cycle < Math.max(1, cycles); cycle++) {
+    for (const round of baseRounds) {
+      const meetings = round.map(([a, b]) => ({ a, b, key: `S${meetingNo++}:${clubPairKey(a, b)}`, idx: 0 }));
+      for (let j = 0; j < K; j++) {
+        meetings.forEach((mt, i) => {
+          const A = byId[mt.a];
+          const B = byId[mt.b];
+          const sideA = pickClubSide({ club: A, matchType, hist, oppClubId: B.id, rng });
+          const sideB = pickClubSide({ club: B, matchType, hist, oppClubId: A.id, rng });
+          recordClubMatch(hist, makeTeamInfo(sideA, A.id, `tmpA${slot}-${i}`), makeTeamInfo(sideB, B.id, `tmpB${slot}-${i}`));
+          out.push({ slot, index: i, clubAId: A.id, clubBId: B.id, sideA, sideB, meetingKey: mt.key });
+        });
+        slot += 1;
+      }
+    }
+  }
+  return { matches: out };
+}
+
+// ON-DEMAND: creates exactly `count` matches, always choosing the pair of
+// clubs that has met least so far (so every club faces every other club about
+// equally). A slot holds at most floor(clubs/2) matches (no club twice) and at
+// most `maxConcurrent` (court count). All matches between the same two clubs
+// belong to one ongoing "series" (meeting key D:<pair>).
+function generateClubOnDemand({ clubs, matchType, count, maxConcurrent = Infinity, hist, firstSlot = 1, rng = Math.random }) {
+  if (clubs.length < 2) return { matches: [], error: "Add at least two clubs first." };
+  const unready = clubs.find((c) => !clubCanField(c, matchType));
+  if (unready) return { matches: [], error: `${unready.name} doesn't have enough ${unready.mode === "fixed" ? "pairs" : "players"} to field a match.` };
+
+  const out = [];
+  let remaining = Math.max(0, Math.floor(count) || 0);
+  let slot = firstSlot;
+  const cap = Math.max(1, Math.min(Math.floor(clubs.length / 2), maxConcurrent));
+  const allPairs = [];
+  for (let i = 0; i < clubs.length; i++) for (let j = i + 1; j < clubs.length; j++) allPairs.push([clubs[i], clubs[j]]);
+
+  while (remaining > 0) {
+    const used = new Set();
+    let inSlot = 0;
+    while (inSlot < cap && remaining > 0) {
+      let best = null;
+      let bestCost = Infinity;
+      for (const [A, B] of allPairs) {
+        if (used.has(A.id) || used.has(B.id)) continue;
+        const cost =
+          get(hist.clubPair, clubPairKey(A.id, B.id)) * 1000 +
+          (get(hist.clubMatches, A.id) + get(hist.clubMatches, B.id)) * 10 +
+          rng();
+        if (cost < bestCost) { bestCost = cost; best = [A, B]; }
+      }
+      if (!best) break;
+      const [A, B] = best;
+      const sideA = pickClubSide({ club: A, matchType, hist, oppClubId: B.id, rng });
+      const sideB = pickClubSide({ club: B, matchType, hist, oppClubId: A.id, rng });
+      recordClubMatch(hist, makeTeamInfo(sideA, A.id, `tmpA${slot}-${inSlot}`), makeTeamInfo(sideB, B.id, `tmpB${slot}-${inSlot}`));
+      out.push({ slot, index: inSlot, clubAId: A.id, clubBId: B.id, sideA, sideB, meetingKey: `D:${clubPairKey(A.id, B.id)}` });
+      used.add(A.id); used.add(B.id);
+      inSlot += 1;
+      remaining -= 1;
+    }
+    slot += 1;
+  }
+  return { matches: out };
+}
+
+// Next free scheduled-meeting number given existing meeting keys ("S12:a|b").
+function nextMeetingNo(meetingKeys) {
+  let max = 0;
+  for (const k of meetingKeys) {
+    const m = /^S(\d+):/.exec(k || "");
+    if (m) max = Math.max(max, Number(m[1]));
+  }
+  return max + 1;
+}
+
+// Club standings. Two ways to win, both reported:
+//  - match wins (club with the most match wins; point differential next)
+//  - meetings won (a meeting is decided by whichever club wins more of its
+//    matches; if level, by point differential in that meeting; else drawn).
+// A meeting only counts once ALL of its matches are completed.
+// rankBy: 'matches' | 'meetings' decides row order.
+function computeClubStandings(clubs, teamsById, matches, rankBy = "matches") {
+  const stats = Object.fromEntries(
+    clubs.map((c) => [c.id, {
+      club: c, played: 0, wins: 0, losses: 0, ties: 0, pointsFor: 0, pointsAgainst: 0,
+      meetingsWon: 0, meetingsLost: 0, meetingsDrawn: 0, meetingsPending: 0,
+    }])
+  );
+  const meetingsByKey = new Map();
+
+  for (const m of matches) {
+    if (!m.team1Id || !m.team2Id) continue;
+    const t1 = teamsById[m.team1Id];
+    const t2 = teamsById[m.team2Id];
+    if (!t1 || !t2 || !t1.clubId || !t2.clubId || t1.clubId === t2.clubId) continue;
+    if (m.status === "bye") continue;
+    const key = m.meetingKey || `D:${clubPairKey(t1.clubId, t2.clubId)}`;
+    if (!meetingsByKey.has(key)) meetingsByKey.set(key, { key, clubIds: [t1.clubId, t2.clubId], matches: [] });
+    const meeting = meetingsByKey.get(key);
+    const done = m.status === "completed";
+    meeting.matches.push({ m, t1, t2, done });
+    if (!done) continue;
+
+    const s1 = stats[t1.clubId];
+    const s2 = stats[t2.clubId];
+    if (!s1 || !s2) continue;
+    s1.played += 1; s2.played += 1;
+    if (m.isTie) { s1.ties += 1; s2.ties += 1; }
+    else if (m.winnerTeamId === m.team1Id) { s1.wins += 1; s2.losses += 1; }
+    else if (m.winnerTeamId === m.team2Id) { s2.wins += 1; s1.losses += 1; }
+    if (m.score1 != null && m.score2 != null) {
+      s1.pointsFor += m.score1; s1.pointsAgainst += m.score2;
+      s2.pointsFor += m.score2; s2.pointsAgainst += m.score1;
+    }
+  }
+
+  const meetings = [];
+  for (const meeting of meetingsByKey.values()) {
+    const [ca, cb] = meeting.clubIds;
+    const wins = { [ca]: 0, [cb]: 0 };
+    const pd = { [ca]: 0, [cb]: 0 };
+    let completed = 0;
+    for (const { m, t1, t2, done } of meeting.matches) {
+      if (!done) continue;
+      completed += 1;
+      if (!m.isTie && m.winnerTeamId === m.team1Id) wins[t1.clubId] += 1;
+      else if (!m.isTie && m.winnerTeamId === m.team2Id) wins[t2.clubId] += 1;
+      if (m.score1 != null && m.score2 != null) {
+        pd[t1.clubId] += m.score1 - m.score2;
+        pd[t2.clubId] += m.score2 - m.score1;
+      }
+    }
+    const total = meeting.matches.length;
+    const decided = completed === total && total > 0;
+    let winnerClubId = null;
+    let drawn = false;
+    if (decided) {
+      if (wins[ca] !== wins[cb]) winnerClubId = wins[ca] > wins[cb] ? ca : cb;
+      else if (pd[ca] !== pd[cb]) winnerClubId = pd[ca] > pd[cb] ? ca : cb;
+      else drawn = true;
+      if (winnerClubId) {
+        const loser = winnerClubId === ca ? cb : ca;
+        if (stats[winnerClubId]) stats[winnerClubId].meetingsWon += 1;
+        if (stats[loser]) stats[loser].meetingsLost += 1;
+      } else if (stats[ca] && stats[cb]) {
+        stats[ca].meetingsDrawn += 1; stats[cb].meetingsDrawn += 1;
+      }
+    } else {
+      if (stats[ca]) stats[ca].meetingsPending += 1;
+      if (stats[cb]) stats[cb].meetingsPending += 1;
+    }
+    meetings.push({
+      key: meeting.key, clubIds: [ca, cb], winsByClub: wins, pointDiffByClub: pd,
+      total, completed, decided, winnerClubId, drawn,
+    });
+  }
+
+  const rows = Object.values(stats).map((s) => ({ ...s, pointDiff: s.pointsFor - s.pointsAgainst }));
+  const nameCmp = (x, y) => String(x.club.name).localeCompare(String(y.club.name));
+  rows.sort(
+    rankBy === "meetings"
+      ? (x, y) => y.meetingsWon - x.meetingsWon || x.meetingsLost - y.meetingsLost || y.wins - x.wins || y.pointDiff - x.pointDiff || nameCmp(x, y)
+      : (x, y) => y.wins - x.wins || y.pointDiff - x.pointDiff || y.meetingsWon - x.meetingsWon || nameCmp(x, y)
+  );
+  return { rows, meetings };
+}
+
+return { clubPairKey, buildClubHistory, recordClubMatch, clubCanField, pickClubSide, planClubRounds, generateClubSchedule, generateClubOnDemand, nextMeetingNo, computeClubStandings };
+})();
+
+/* ============================================================
    DATA HELPERS
 ============================================================ */
 function activeT() { return store.tournaments[ui.activeId]; }
@@ -552,6 +893,7 @@ function newTournament() {
     id: uid(), name: "Tournament", format: "round_robin", matchType: "doubles", scoringMode: "score",
     numPools: 1, advanceCount: 0, timerEnabled: true, defaultMinutes: 15, status: "setup",
     fixedPartners: true, requireMixedDoubles: false, groupWomensDoubles: false, catchUpLatecomers: true, levelNames: [], thirdPlaceMatch: false,
+    clubs: [], clubRankBy: "matches",
     teams: [], players: [], courts: [], matches: [], createdAt: Date.now(),
   };
 }
@@ -843,6 +1185,153 @@ function generateOpenPlayRounds(t, numMatchesRequested) {
   saveStore(); render();
 }
 
+/* ============================================================
+   CLUB VS CLUB — data adapters and actions
+============================================================ */
+function clubModels(t) {
+  const activeById = {};
+  t.players.forEach((p) => { if (p.active) activeById[p.id] = p; });
+  return (t.clubs || []).map((c) => {
+    const mode = c.partnerMode === "fixed" ? "fixed" : "rotating";
+    const pairs = mode === "fixed"
+      ? t.teams.filter((x) => x.clubId === c.id && x.sourcePlayer1Id && activeById[x.sourcePlayer1Id] && (!x.sourcePlayer2Id || activeById[x.sourcePlayer2Id]))
+          .map((x) => ({ teamId: x.id, players: [x.sourcePlayer1Id, x.sourcePlayer2Id].filter(Boolean) }))
+      : [];
+    const roster = mode === "rotating" ? t.players.filter((p) => p.active && p.clubId === c.id).map((p) => p.id) : [];
+    return { id: c.id, name: c.name, mode, pairs, players: roster };
+  });
+}
+function clubTeamsNorm(t) {
+  const m = {};
+  t.teams.forEach((x) => { m[x.id] = { id: x.id, clubId: x.clubId, players: [x.sourcePlayer1Id, x.sourcePlayer2Id].filter(Boolean) }; });
+  return m;
+}
+function clubMatchesNorm(t) {
+  return t.matches.map((m) => ({
+    team1Id: m.team1Id, team2Id: m.team2Id, status: m.status, winnerTeamId: m.winnerId,
+    isTie: m.isTie, score1: m.score1, score2: m.score2, meetingKey: m.meetingKey,
+  }));
+}
+function addClub(t, name, mode) {
+  t.clubs = t.clubs || [];
+  t.clubs.push({ id: uid(), name, partnerMode: mode === "fixed" ? "fixed" : "rotating" });
+  saveStore(); render();
+}
+function removeClub(t, id) {
+  const c = t.clubs.find((x) => x.id === id);
+  if (!c) return;
+  const teamIds = new Set(t.teams.filter((x) => x.clubId === id).map((x) => x.id));
+  const played = t.matches.some((m) => teamIds.has(m.team1Id) || teamIds.has(m.team2Id));
+  if (!confirm(played ? "Delete " + c.name + "? Its players AND every match it played will be permanently removed." : "Delete " + c.name + " and its roster?")) return;
+  t.matches = t.matches.filter((m) => !teamIds.has(m.team1Id) && !teamIds.has(m.team2Id));
+  t.teams = t.teams.filter((x) => x.clubId !== id);
+  t.players = t.players.filter((p) => p.clubId !== id);
+  t.clubs = t.clubs.filter((x) => x.id !== id);
+  saveStore(); render();
+}
+function addClubRotatingPlayer(t, clubId, name) {
+  t.players.push({ id: uid(), name, gender: null, level: null, active: true, joinBaseline: 0, clubId });
+  saveStore(); render();
+}
+function addClubPair(t, clubId, a, b) {
+  const doubles = t.matchType === "doubles";
+  const p1 = { id: uid(), name: a, gender: null, level: null, active: true, joinBaseline: 0, clubId };
+  t.players.push(p1);
+  let p2 = null;
+  if (doubles) { p2 = { id: uid(), name: b, gender: null, level: null, active: true, joinBaseline: 0, clubId }; t.players.push(p2); }
+  t.teams.push({
+    id: uid(), name: doubles ? a + " / " + b : a, player1: a, player2: doubles ? b : null,
+    gender: null, level: null, pool: 1, seed: null,
+    sourcePlayer1Id: p1.id, sourcePlayer2Id: p2 ? p2.id : null, clubId,
+  });
+  saveStore(); render();
+}
+function removeClubPlayer(t, id) {
+  const p = t.players.find((x) => x.id === id);
+  if (p) p.active = false;
+  saveStore(); render();
+}
+function removeClubPair(t, teamId) {
+  const team = t.teams.find((x) => x.id === teamId);
+  if (!team) return;
+  const ids = [team.sourcePlayer1Id, team.sourcePlayer2Id].filter(Boolean);
+  const played = t.matches.some((m) => m.team1Id === teamId || m.team2Id === teamId);
+  if (played) {
+    // Keep the match history; just retire the pair so it's no longer scheduled.
+    t.players.forEach((p) => { if (ids.includes(p.id)) p.active = false; });
+  } else {
+    t.teams = t.teams.filter((x) => x.id !== teamId);
+    t.players = t.players.filter((p) => !ids.includes(p.id));
+  }
+  saveStore(); render();
+}
+
+// kind: "demand" (count balanced matches) or "schedule" (full club schedule)
+function generateClubMatches(t, kind, opts) {
+  const models = clubModels(t);
+  const hist = Clubs.buildClubHistory(clubMatchesNorm(t), clubTeamsNorm(t));
+  const firstSlot = t.matches.length > 0 ? Math.max(...t.matches.map((m) => m.round)) + 1 : 1;
+  let gen;
+  if (kind === "schedule") {
+    if (t.matches.some((m) => (m.meetingKey || "").charAt(0) === "S") && !confirm("A club schedule has already been generated. Generate another full set of meetings?")) return;
+    gen = Clubs.generateClubSchedule({
+      clubs: models, matchType: t.matchType, matchesPerMeeting: opts.perMeeting, cycles: opts.cycles, hist, firstSlot,
+      firstMeetingNo: Clubs.nextMeetingNo(t.matches.map((m) => m.meetingKey)),
+    });
+  } else {
+    gen = Clubs.generateClubOnDemand({
+      clubs: models, matchType: t.matchType, count: opts.count,
+      maxConcurrent: t.courts.length > 0 ? t.courts.length : Infinity, hist, firstSlot,
+    });
+  }
+  if (gen.error) { ui.clubError = gen.error; render(); return; }
+  if (gen.matches.length === 0) { ui.clubError = "Nothing to generate."; render(); return; }
+  ui.clubError = "";
+
+  const playersById = Object.fromEntries(t.players.map((p) => [p.id, p]));
+  const teamIds = [];
+  const matchIds = [];
+  gen.matches.forEach((gm) => {
+    const ids = [[gm.sideA, gm.clubAId], [gm.sideB, gm.clubBId]].map((pair) => {
+      const side = pair[0], clubId = pair[1];
+      if (side.teamId) return side.teamId;
+      const p1 = playersById[side.players[0]], p2 = side.players[1] ? playersById[side.players[1]] : null;
+      const id = uid();
+      t.teams.push({
+        id, name: side.players.map((pid) => (playersById[pid] ? playersById[pid].name : "?")).join(" / "),
+        player1: p1 ? p1.name : "?", player2: p2 ? p2.name : null, gender: null, level: null, pool: 1, seed: null,
+        sourcePlayer1Id: side.players[0], sourcePlayer2Id: side.players[1] || null, clubId,
+      });
+      teamIds.push(id);
+      return id;
+    });
+    const mid = uid();
+    matchIds.push(mid);
+    t.matches.push({
+      id: mid, round: gm.slot, matchIndex: gm.index, pool: 1, stage: "group",
+      team1Id: ids[0], team2Id: ids[1], score1: null, score2: null, winnerId: null,
+      isTie: false, status: "scheduled", minutes: t.defaultMinutes, startedAt: null,
+      nextMatchId: null, nextSlot: null, courtId: null, meetingKey: gm.meetingKey,
+    });
+  });
+  if (t.status === "setup") t.status = "in_progress";
+  const idSet = new Set(matchIds);
+  assignCourts(t, (m) => idSet.has(m.id));
+  ui.lastClubBatch = { tournamentId: t.id, matchIds, teamIds };
+  saveStore(); render();
+}
+function undoClubBatch(t) {
+  const b = ui.lastClubBatch;
+  if (!b || b.tournamentId !== t.id) return;
+  const batch = t.matches.filter((m) => b.matchIds.includes(m.id));
+  if (batch.some((m) => m.status !== "scheduled")) { alert("Some of those matches have already started or been completed — undo is only available before any of them are played."); return; }
+  if (!confirm("Remove the " + batch.length + " match" + (batch.length !== 1 ? "es" : "") + " just generated?")) return;
+  t.matches = t.matches.filter((m) => !b.matchIds.includes(m.id));
+  t.teams = t.teams.filter((x) => !b.teamIds.includes(x.id));
+  ui.lastClubBatch = null;
+  saveStore(); render();
+}
+
 // Creates the 3rd place match (the two semifinal losers play each
 // other) and routes each semifinal's loser into it — separate from
 // nextMatchId/nextSlot, which only ever carries the winner. Skipped
@@ -1050,7 +1539,7 @@ function renderHeader(t) {
       </div>
     </div>
     <h1 class="title">${esc(t.name)}</h1>
-    <div class="subtitle">${t.format === "round_robin" ? "Round robin" : "Single-elimination bracket"} &middot; ${t.matchType}</div>
+    <div class="subtitle">${t.format === "round_robin" ? "Round robin" : t.format === "club" ? "Club vs club" : "Single-elimination bracket"} &middot; ${t.matchType}</div>
   </div>`;
 }
 
@@ -1075,7 +1564,13 @@ function renderEditSettings(t) {
     <select id="e-format" ${locked ? "disabled" : ""}>
       <option value="round_robin"${t.format === "round_robin" ? " selected" : ""}>Round robin</option>
       <option value="single_elim"${t.format === "single_elim" ? " selected" : ""}>Single-elimination bracket</option>
+      <option value="club"${t.format === "club" ? " selected" : ""}>Club vs club</option>
     </select>
+    <div id="e-clubwrap" style="display:none;">
+      <div class="field-label">Winning club is decided by</div>
+      <select id="e-clubrank"><option value="matches"${t.clubRankBy !== "meetings" ? " selected" : ""}>Most match wins (point differential breaks ties)</option><option value="meetings"${t.clubRankBy === "meetings" ? " selected" : ""}>Most club meetings won</option></select>
+      <div class="helper">Both are always shown in the standings.</div>
+    </div>
     <div id="e-openplaywrap">
       <label class="checkbox-label"><input type="checkbox" id="e-openplay" ${isOpenPlay ? "checked" : ""} ${locked ? "disabled" : ""} /> Open play — rotate partners/opponents each match</label>
       <div id="e-mixedwrap" style="display:none;">
@@ -1148,7 +1643,7 @@ function renderList() {
     list.forEach((t) => {
       body += h`<div class="card" data-action="open" data-id="${t.id}" style="cursor:pointer">
         <div class="name">${esc(t.name)}</div>
-        <div class="sub">${t.format === "round_robin" ? "Round robin" : "Bracket"} &middot; ${t.matchType} &middot; ${t.status.replace("_", " ")}</div>
+        <div class="sub">${t.format === "round_robin" ? "Round robin" : t.format === "club" ? "Club vs club" : "Bracket"} &middot; ${t.matchType} &middot; ${t.status.replace("_", " ")}</div>
       </div>`;
     });
   }
@@ -1166,7 +1661,13 @@ function renderList() {
       <input type="text" id="f-name" value="Tournament" />
       ${renderLevelsEditor(ui.newLevelNames, "new")}
       <div class="field-label">Format</div>
-      <select id="f-format"><option value="round_robin">Round robin</option><option value="single_elim">Single-elimination bracket</option></select>
+      <select id="f-format"><option value="round_robin">Round robin</option><option value="single_elim">Single-elimination bracket</option><option value="club">Club vs club</option></select>
+      <div id="f-clubwrap" style="display:none;">
+        <div class="helper">Two or more clubs compete. Every match is one club's pair against a different club's pair. Each club chooses fixed pairs or rotating partners when you add it.</div>
+        <div class="field-label">Winning club is decided by</div>
+        <select id="f-clubrank"><option value="matches">Most match wins (point differential breaks ties)</option><option value="meetings">Most club meetings won</option></select>
+        <div class="helper">Both are always shown in the standings — you can switch any time.</div>
+      </div>
       <div class="field-label">Match type</div>
       <select id="f-matchtype"><option value="doubles">Doubles</option><option value="singles">Singles</option></select>
       <div class="field-label">Scoring</div>
@@ -1278,6 +1779,117 @@ function renderPlayersTab(t) {
   return out;
 }
 
+function renderClubsTab(t) {
+  const doubles = t.matchType === "doubles";
+  let out = h`<div class="card">
+    <div class="field-label">Club name</div><input type="text" id="cl-name" placeholder="e.g. Dinking Master Club" />
+    <div class="field-label">How does this club play?</div>
+    <select id="cl-mode"><option value="rotating">Rotating partners — new pair every match</option><option value="fixed">Fixed partners — registered pairs</option></select>
+    <button class="btn btn-primary" data-action="add-club" style="margin-top:10px;">+ Add club</button>
+  </div>`;
+  const clubs = t.clubs || [];
+  if (clubs.length === 0) out += `<div class="helper">Add at least two clubs. Every match is one club against a different club.</div>`;
+  const models = clubModels(t);
+  clubs.forEach((c) => {
+    const fixed = c.partnerMode === "fixed";
+    const model = models.find((m) => m.id === c.id);
+    const roster = t.players.filter((p) => p.active && p.clubId === c.id);
+    const pairs = fixed ? t.teams.filter((x) => model.pairs.some((p) => p.teamId === x.id)) : [];
+    out += h`<div class="card">
+      <div class="row-between">
+        <div><div class="name">${esc(c.name)}</div>
+          <div class="sub">${fixed ? "Fixed pairs &middot; " + pairs.length : "Rotating partners &middot; " + roster.length + " player" + (roster.length !== 1 ? "s" : "")}</div></div>
+        <button class="x-btn" data-action="remove-club" data-id="${c.id}">&times;</button>
+      </div>
+      <div class="btn-row" style="gap:6px; margin-top:10px;">
+        <input type="text" id="cl-a-${c.id}" placeholder="${fixed ? "Player 1" : "Player name"}" style="flex:1; min-width:0;" />
+        ${fixed && doubles ? `<input type="text" id="cl-b-${c.id}" placeholder="Player 2" style="flex:1; min-width:0;" />` : ""}
+        <button class="btn btn-primary" style="flex:0 0 auto; padding:8px 12px;" data-action="${fixed ? "add-club-pair" : "add-club-player"}" data-id="${c.id}">+ ${fixed ? "Pair" : "Add"}</button>
+      </div>`;
+    if (fixed) pairs.forEach((x) => { out += `<div class="row-between" style="font-size:13px; padding:5px 0; border-bottom:1px solid var(--line);"><span>${esc(x.name)}</span><button class="x-btn" data-action="remove-club-pair" data-id="${x.id}">&times;</button></div>`; });
+    else roster.forEach((p) => { out += `<div class="row-between" style="font-size:13px; padding:5px 0; border-bottom:1px solid var(--line);"><span>${esc(p.name)}</span><button class="x-btn" data-action="remove-club-player" data-id="${p.id}">&times;</button></div>`; });
+    if ((fixed && pairs.length === 0) || (!fixed && roster.length === 0)) out += `<div class="helper" style="margin:6px 0 0;">${fixed ? "No pairs yet." : "No players yet."}</div>`;
+    out += `</div>`;
+  });
+  return out;
+}
+
+function renderClubMatchControls(t) {
+  const clubs = t.clubs || [];
+  if (clubs.length < 2) return `<div class="helper">Add at least two clubs (Clubs tab) before generating matches.</div>`;
+  const per = ui.clubPer || 3, cyc = ui.clubCycles || 1;
+  const totalMatches = (clubs.length * (clubs.length - 1) / 2) * per * cyc;
+  let out = h`<div class="card">
+    <div class="field-label">Generate matches</div>
+    <div class="btn-row">
+      <input type="number" id="cm-count" min="1" value="1" style="flex:1" />
+      <button class="btn btn-accent" data-action="generate-club-demand" style="flex:0 0 130px;">Generate</button>
+    </div>
+    <div class="helper">Balanced on the spot: the clubs that have met least play next, and rotating clubs rest nobody until everyone has played.</div>
+    <button class="x-btn" style="color:var(--green); font-size:12.5px; font-weight:700; padding:6px 0;" data-action="toggle-club-schedule">${ui.showClubSchedule ? "Hide club schedule" : "Or generate a full club schedule &rarr;"}</button>`;
+  if (ui.showClubSchedule) {
+    out += h`<div style="margin-top:6px;">
+      <div class="field-label">Matches per meeting</div><input type="number" id="cm-per" min="1" value="${per}" />
+      <div class="field-label">Times each club faces every other club</div><input type="number" id="cm-cycles" min="1" value="${cyc}" />
+      <div class="helper">${clubs.length} clubs, ${per} match${per !== 1 ? "es" : ""} per meeting, ${cyc}x around: ${totalMatches} matches in all.</div>
+      <button class="btn btn-primary" data-action="generate-club-schedule">Generate club schedule</button>
+    </div>`;
+  }
+  const b = ui.lastClubBatch;
+  if (b && b.tournamentId === t.id && t.matches.some((m) => b.matchIds.includes(m.id))) {
+    out += `<button class="btn btn-outline" style="margin-top:8px; color:var(--coral);" data-action="undo-club-batch">Undo last generate</button>`;
+  }
+  if (ui.clubError) out += `<div class="helper" style="color:var(--coral);">${esc(ui.clubError)}</div>`;
+  out += `</div>`;
+  return out;
+}
+
+function renderClubStandings(t) {
+  const rankBy = ui.clubRankBy || t.clubRankBy || "matches";
+  const clubs = t.clubs || [];
+  const nameOf = Object.fromEntries(clubs.map((c) => [c.id, c.name]));
+  const res = Clubs.computeClubStandings(clubModels(t), clubTeamsNorm(t), clubMatchesNorm(t), rankBy);
+  const showScores = t.scoringMode === "score";
+  const pd = (n) => (n > 0 ? "+" + n : String(n));
+  const playedAny = res.rows.some((r) => r.played > 0);
+  const allDone = t.matches.length > 0 && t.matches.every((m) => m.status === "completed");
+  let out = "";
+  if (playedAny) out += `<div class="champion-banner">&#127942; ${allDone ? "WINNING CLUB" : "LEADING CLUB"}<div class="name">${esc(res.rows[0].club.name)}</div></div>`;
+  out += `<div class="field-label">Rank clubs by</div>
+    <div class="btn-row" style="margin-bottom:6px;">
+      <button class="tab${rankBy === "matches" ? " active" : ""}" style="flex:1" data-action="set-club-rank" data-mode="matches">Match wins</button>
+      <button class="tab${rankBy === "meetings" ? " active" : ""}" style="flex:1" data-action="set-club-rank" data-mode="meetings">Meetings won</button>
+    </div>
+    <div class="helper">${rankBy === "matches" ? "The club with the most match wins leads (point differential breaks ties)." : "A meeting goes to the club that wins more of its matches. The club with the most meetings won leads."}</div>`;
+  out += `<table class="standings"><thead><tr><th>Club</th><th>MP</th><th>W</th><th>L</th><th>T</th>${showScores ? "<th>+/-</th>" : ""}<th>Mtg W-L-D</th></tr></thead><tbody>`;
+  res.rows.forEach((r) => {
+    out += `<tr><td>${esc(r.club.name)}</td><td>${r.played}</td><td>${r.wins}</td><td>${r.losses}</td><td>${r.ties}</td>${showScores ? "<td>" + pd(r.pointDiff) + "</td>" : ""}<td>${r.meetingsWon}-${r.meetingsLost}-${r.meetingsDrawn}${r.meetingsPending > 0 ? ` <span style="font-size:9px;color:var(--fade)">(${r.meetingsPending} open)</span>` : ""}</td></tr>`;
+  });
+  out += `</tbody></table>`;
+  if (res.meetings.length > 0) {
+    out += `<div class="pool-header">Meetings</div>`;
+    res.meetings.forEach((mt) => {
+      const a = mt.clubIds[0], b = mt.clubIds[1];
+      const w = (id) => `font-weight:${mt.winnerClubId === id ? 700 : 400}; color:${mt.winnerClubId === id ? "var(--green)" : "inherit"}`;
+      out += `<div class="row-between" style="font-size:12px; padding:5px 0; border-bottom:1px solid var(--line);">
+        <div><span style="${w(a)}">${esc(nameOf[a])}</span> vs <span style="${w(b)}">${esc(nameOf[b])}</span>${mt.key.charAt(0) === "S" ? "" : ' <span style="font-size:9px;color:var(--fade)">&middot; series</span>'}</div>
+        <div style="color:var(--fade)">${mt.winsByClub[a]}&ndash;${mt.winsByClub[b]}${mt.decided ? (mt.drawn ? " &middot; draw" : "") : " &middot; " + mt.completed + "/" + mt.total + " played"}</div>
+      </div>`;
+    });
+  }
+  const groupMatches = t.matches.filter((m) => m.stage === "group");
+  const ps = computePlayerStandings(t.players.filter((p) => p.clubId), groupMatches, teamsById(t));
+  if (ps.length > 0) {
+    out += `<div class="pool-header">Player standings</div><table class="standings"><thead><tr><th>Player</th><th>Club</th><th>GP</th><th>W</th><th>L</th>${showScores ? "<th>+/-</th>" : ""}</tr></thead><tbody>`;
+    ps.forEach((s) => {
+      out += `<tr style="${s.player.active ? "" : "opacity:.5"}"><td>${esc(s.player.name)}${!s.player.active ? " (removed)" : ""}</td><td style="font-size:10px;color:var(--fade)">${esc(nameOf[s.player.clubId] || "—")}</td><td>${s.played}</td><td>${s.wins}</td><td>${s.losses}</td>${showScores ? "<td>" + pd(s.pointDiff) + "</td>" : ""}</tr>`;
+    });
+    out += `</tbody></table>`;
+  }
+  if (!showScores) out += `<div class="helper">Point differential isn't tracked in winner-only mode.</div>`;
+  return out;
+}
+
 function renderCourtsTab(t) {
   const editingCourt = ui.editingCourtId ? t.courts.find((c) => c.id === ui.editingCourtId) : null;
   let out = "";
@@ -1359,6 +1971,7 @@ function renderMatchCard(t, m, matchNumber) {
     const winnerClass = (side === "team1" ? m.winnerId === m.team1Id : m.winnerId === m.team2Id) ? " winner" : "";
     return h`<div class="team-name${side === "team2" ? " right" : ""}${winnerClass}">
       ${esc(team ? team.name : "TBD")}
+      ${t.format === "club" && team && team.clubId ? `<div style="font-size:10px; font-weight:600; color:var(--fade); text-transform:uppercase; letter-spacing:.3px;">${esc(((t.clubs || []).find((c) => c.id === team.clubId) || {}).name || "")}</div>` : ""}
       ${canSwap ? `<button class="x-btn" style="color:var(--fade); font-size:11px; padding:0 0 0 4px;" data-action="begin-swap" data-id="${m.id}" data-side="${side}">&#9998;</button>` : ""}
     </div>`;
   }
@@ -1391,7 +2004,7 @@ function renderMatchCard(t, m, matchNumber) {
   }
   const courtOptions = t.courts.map((c) => `<option value="${c.id}"${c.id === m.courtId ? " selected" : ""}>${esc(c.label)}</option>`).join("");
   return h`<div class="match-card">
-    ${m.isThirdPlace ? `<div style="font-size:10px; font-weight:700; color:var(--citrus); text-transform:uppercase; letter-spacing:.3px; margin-bottom:6px;">3rd Place Match</div>` : matchNumber != null ? `<div style="font-size:10px; font-weight:700; color:var(--fade); text-transform:uppercase; letter-spacing:.3px; margin-bottom:6px;">Match ${matchNumber}</div>` : ""}
+    ${m.isThirdPlace ? `<div style="font-size:10px; font-weight:700; color:var(--citrus); text-transform:uppercase; letter-spacing:.3px; margin-bottom:6px;">3rd Place Match</div>` : matchNumber != null ? `<div style="font-size:10px; font-weight:700; color:var(--fade); text-transform:uppercase; letter-spacing:.3px; margin-bottom:6px;">Match ${matchNumber}${t.format === "club" && m.meetingKey ? ` <span style="font-weight:600; text-transform:none; letter-spacing:0;">&middot; ${m.meetingKey.charAt(0) === "S" ? "Meeting " + m.meetingKey.slice(1).split(":")[0] : "Series"}</span>` : ""}</div>` : ""}
     <div class="match-teams">
       ${renderTeamSide(t1, "team1", "left")}
       <div class="vs">vs</div>
@@ -1409,7 +2022,7 @@ function renderMatchCard(t, m, matchNumber) {
 }
 
 function renderMatchesTab(t) {
-  let out = "";
+  let out = t.format === "club" ? renderClubMatchControls(t) : "";
   const missing = t.courts.length > 0 ? missingCourtCount(t) : 0;
   if (missing > 0) {
     out += `<button class="btn btn-accent" data-action="auto-assign-courts">Auto-assign courts (${missing} without one)</button>
@@ -1421,8 +2034,8 @@ function renderMatchesTab(t) {
   pools.forEach((pool) => {
     const pm = t.numPools > 1 ? groupMatches.filter((m) => m.pool === pool) : groupMatches;
     if (t.numPools > 1) out += `<div class="pool-header">Pool ${pool}</div>`;
-    if (t.fixedPartners === false) {
-      // Open play: no "Round" grouping headers — just every match, in
+    if (t.fixedPartners === false || t.format === "club") {
+      // Open play / club vs club: no "Round" grouping headers — just every match, in
       // order, numbered sequentially.
       const sorted = [...pm].sort((a, b) => a.round - b.round || a.matchIndex - b.matchIndex);
       sorted.forEach((m, idx) => { out += renderMatchCard(t, m, idx + 1); });
@@ -1451,11 +2064,12 @@ function renderMatchesTab(t) {
       });
     }
   }
-  if (t.matches.length === 0) out = `<div class="empty">No matches generated yet.</div>`;
+  if (t.matches.length === 0) out += `<div class="empty">No matches generated yet.</div>`;
   return out;
 }
 
 function renderStandingsTab(t) {
+  if (t.format === "club") return renderClubStandings(t);
   let out = "";
   const groupMatches = t.matches.filter((m) => m.stage === "group");
   const playoffMatches = t.matches.filter((m) => m.stage === "playoff");
@@ -1510,13 +2124,14 @@ function renderStandingsTab(t) {
 
 function renderDetail(t) {
   const isOpenPlay = t.fixedPartners === false;
+  const isClub = t.format === "club";
   let out = `<div class="tabs">
-    <button class="tab${ui.tab === "teams" ? " active" : ""}" data-action="set-tab" data-tab="teams">${isOpenPlay ? "Players" : "Teams"} &middot; ${isOpenPlay ? t.players.filter((p) => p.active).length : t.teams.length}</button>
+    <button class="tab${ui.tab === "teams" ? " active" : ""}" data-action="set-tab" data-tab="teams">${isClub ? "Clubs" : isOpenPlay ? "Players" : "Teams"} &middot; ${isClub ? (t.clubs || []).length : isOpenPlay ? t.players.filter((p) => p.active).length : t.teams.length}</button>
     <button class="tab${ui.tab === "courts" ? " active" : ""}" data-action="set-tab" data-tab="courts">Courts &middot; ${t.courts.length}</button>
     <button class="tab${ui.tab === "matches" ? " active" : ""}" data-action="set-tab" data-tab="matches">Matches</button>
     <button class="tab${ui.tab === "standings" ? " active" : ""}" data-action="set-tab" data-tab="standings">Standings</button>
   </div><div class="body">`;
-  if (ui.tab === "teams") out += isOpenPlay ? renderPlayersTab(t) : renderTeamsTab(t);
+  if (ui.tab === "teams") out += isClub ? renderClubsTab(t) : isOpenPlay ? renderPlayersTab(t) : renderTeamsTab(t);
   if (ui.tab === "courts") out += renderCourtsTab(t);
   if (ui.tab === "matches") out += renderMatchesTab(t);
   if (ui.tab === "standings") out += renderStandingsTab(t);
@@ -1581,6 +2196,7 @@ document.addEventListener("click", (e) => {
       levelNames: [...ui.newLevelNames],
       thirdPlaceMatch: (format === "single_elim" || (format === "round_robin" && !openPlay && Number(document.getElementById("f-advance").value) >= 1)) && document.getElementById("f-third").checked,
       catchUpLatecomers: document.getElementById("f-catchup").checked,
+      clubRankBy: format === "club" ? document.getElementById("f-clubrank").value : "matches",
     };
     ui.showNewForm = false;
     createTournament(data);
@@ -1634,8 +2250,9 @@ document.addEventListener("click", (e) => {
       updates.requireMixedDoubles = openPlay && matchType === "doubles" && document.getElementById("e-mixed").checked && !document.getElementById("e-groupwomen").checked;
       updates.groupWomensDoubles = openPlay && matchType === "doubles" && document.getElementById("e-groupwomen").checked;
       updates.numPools = (format === "round_robin" && !openPlay) ? Math.max(1, Number(document.getElementById("e-pools").value) || 1) : 1;
-      if (format === "single_elim" || openPlay) updates.advanceCount = 0;
+      if (format === "single_elim" || format === "club" || openPlay) updates.advanceCount = 0;
     }
+    if ((!locked ? document.getElementById("e-format").value : et.format) === "club") updates.clubRankBy = document.getElementById("e-clubrank").value;
     if (et.fixedPartners === false && et.catchUpLatecomers !== false && updates.catchUpLatecomers === false) {
       forgiveCatchUpDeficits(et);
     }
@@ -1663,6 +2280,39 @@ document.addEventListener("click", (e) => {
     addPlayer(t, { name, gender: document.getElementById("pl-gender").value, level: document.getElementById("pl-level").value.trim() });
   }
   else if (action === "remove-player") { removePlayer(t, el.dataset.id); }
+  else if (action === "add-club") {
+    const name = document.getElementById("cl-name").value.trim();
+    if (!name) return;
+    addClub(t, name, document.getElementById("cl-mode").value);
+  }
+  else if (action === "remove-club") { removeClub(t, el.dataset.id); }
+  else if (action === "add-club-player") {
+    const name = document.getElementById("cl-a-" + el.dataset.id).value.trim();
+    if (!name) return;
+    addClubRotatingPlayer(t, el.dataset.id, name);
+  }
+  else if (action === "add-club-pair") {
+    const a = document.getElementById("cl-a-" + el.dataset.id).value.trim();
+    const bEl = document.getElementById("cl-b-" + el.dataset.id);
+    const b = bEl ? bEl.value.trim() : "";
+    if (!a || (t.matchType === "doubles" && !b)) return;
+    addClubPair(t, el.dataset.id, a, b);
+  }
+  else if (action === "remove-club-player") { removeClubPlayer(t, el.dataset.id); }
+  else if (action === "remove-club-pair") { removeClubPair(t, el.dataset.id); }
+  else if (action === "generate-club-demand") {
+    const n = Math.max(1, Number(document.getElementById("cm-count").value) || 1);
+    ui.tab = "matches";
+    generateClubMatches(t, "demand", { count: n });
+  }
+  else if (action === "generate-club-schedule") {
+    ui.clubPer = Math.max(1, Number(document.getElementById("cm-per").value) || 1);
+    ui.clubCycles = Math.max(1, Number(document.getElementById("cm-cycles").value) || 1);
+    generateClubMatches(t, "schedule", { perMeeting: ui.clubPer, cycles: ui.clubCycles });
+  }
+  else if (action === "toggle-club-schedule") { ui.showClubSchedule = !ui.showClubSchedule; render(); }
+  else if (action === "undo-club-batch") { undoClubBatch(t); }
+  else if (action === "set-club-rank") { ui.clubRankBy = el.dataset.mode; t.clubRankBy = el.dataset.mode; saveStore(); render(); }
   else if (action === "generate-openplay-rounds") {
     const n = Math.max(1, Number(document.getElementById("pl-rounds").value) || 1);
     generateOpenPlayRounds(t, n);
@@ -1730,6 +2380,8 @@ function wireSetupFormToggles() {
     if (!formatSel || !matchtypeSel || !openplayChk) return;
     function update() {
       const isRR = formatSel.value === "round_robin";
+      const clubWrap = document.getElementById(prefix + "-clubwrap");
+      if (clubWrap) clubWrap.style.display = formatSel.value === "club" ? "" : "none";
       document.getElementById(prefix + "-openplaywrap").style.display = isRR ? "" : "none";
       document.getElementById(prefix + "-poolswrap").style.display = (isRR && !openplayChk.checked) ? "" : "none";
       document.getElementById(prefix + "-mixedwrap").style.display = (isRR && openplayChk.checked && matchtypeSel.value === "doubles") ? "" : "none";

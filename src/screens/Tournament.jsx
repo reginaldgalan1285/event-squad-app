@@ -4,6 +4,7 @@ import { ArrowLeft, Plus, Trophy, Play, X, Pencil, Check, Download } from "lucid
 import { supabase } from "../supabaseClient";
 import { generateRoundRobin, buildBracketSkeleton, computeStandings, roundLabel, generateBestOpenPlayRound, computePlayerStandings, buildOpenPlayHistory, planCourtAssignments, interleaveByPool } from "../lib/tournament";
 import jsPDF from "jspdf";
+import { ClubsPanel, ClubMatchControls, ClubStandings } from "./ClubPanels";
 
 function LevelsEditor({ levelNames, setLevelNames, newLevelInput, setNewLevelInput }) {
   function addLevel() {
@@ -81,6 +82,9 @@ export default function Tournament({ session }) {
   const [teams, setTeams] = useState([]);
   const [courts, setCourts] = useState([]);
   const [matches, setMatches] = useState([]);
+  const [clubs, setClubs] = useState([]);
+  const [lastClubBatch, setLastClubBatch] = useState(null);
+  const [clubRankBy, setClubRankBy] = useState("matches");
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState("teams");
   const [generating, setGenerating] = useState(false);
@@ -147,22 +151,25 @@ export default function Tournament({ session }) {
     setTournament(tData || null);
 
     if (tData) {
-      const [{ data: teamData }, { data: courtData }, { data: matchData }, { data: playerData }] = await Promise.all([
+      const [{ data: teamData }, { data: courtData }, { data: matchData }, { data: playerData }, { data: clubData }] = await Promise.all([
         supabase.from("tournament_teams").select("*").eq("tournament_id", tData.id).order("created_at"),
         supabase.from("tournament_courts").select("*").eq("tournament_id", tData.id).order("created_at"),
         supabase.from("tournament_matches").select("*").eq("tournament_id", tData.id).order("round_number").order("match_index"),
         supabase.from("tournament_players").select("*").eq("tournament_id", tData.id).order("joined_at"),
+        supabase.from("tournament_clubs").select("*").eq("tournament_id", tData.id).order("created_at"),
       ]);
       setTeams(teamData || []);
       setCourts(courtData || []);
       setMatches(matchData || []);
       setPlayers(playerData || []);
+      setClubs(clubData || []);
       if (matchData && matchData.length > 0) setTab((t) => (t === "teams" || t === "courts" ? "matches" : t));
     } else {
       setTeams([]);
       setCourts([]);
       setMatches([]);
       setPlayers([]);
+      setClubs([]);
       setTab("teams");
     }
     setLoading(false);
@@ -194,6 +201,7 @@ export default function Tournament({ session }) {
         scoring_mode: scoringMode,
         default_match_minutes: Number(defaultMinutes) || 15,
         num_pools: format === "round_robin" ? Math.max(1, Number(numPools) || 1) : 1,
+        club_rank_by: format === "club" ? clubRankBy : "matches",
         timer_enabled: timerEnabled,
         advance_count: format === "round_robin" && fixedPartners ? Number(advanceCount) || 0 : 0,
         fixed_partners: format === "round_robin" ? fixedPartners : true,
@@ -217,6 +225,7 @@ export default function Tournament({ session }) {
       setRequireMixedDoubles(false);
       setGroupWomensDoubles(false);
       setCatchUpLatecomers(true);
+      setClubRankBy("matches");
       setLevelNames([]);
       setThirdPlaceMatchOpt(false);
       await loadAll();
@@ -251,6 +260,7 @@ export default function Tournament({ session }) {
       updates.catch_up_latecomers = catchUpLatecomers;
     }
     updates.level_names = levelNames;
+    if (tournament.format === "club") updates.club_rank_by = clubRankBy;
     // Switching catch-up OFF: forgive any deficit of 2+ games right now (e.g.
     // latecomers part-way through catching up), per pool, so they continue
     // level with the pack instead of the join-time baseline double-counting
@@ -296,6 +306,7 @@ export default function Tournament({ session }) {
     setCatchUpLatecomers(tournament.catch_up_latecomers !== false);
     setLevelNames(tournament.level_names || []);
     setThirdPlaceMatchOpt(!!tournament.third_place_match);
+    setClubRankBy(tournament.club_rank_by === "meetings" ? "meetings" : "matches");
     setEditingSettings(true);
   }
 
@@ -1058,7 +1069,7 @@ export default function Tournament({ session }) {
     const t2 = m.team2_id ? teamsById[m.team2_id] : null;
     const court = m.court_id ? courtsById[m.court_id] : null;
     const draft = scoreDrafts[m.id] || {};
-    const allowTie = tournament.format === "round_robin" && m.stage !== "playoff";
+    const allowTie = (tournament.format === "round_robin" || tournament.format === "club") && m.stage !== "playoff";
 
     if (m.status === "bye") {
       return (
@@ -1110,6 +1121,11 @@ export default function Tournament({ session }) {
       return (
         <div className={`tmatch-team ${m.winner_team_id === teamId ? "winner" : ""}`} style={{ textAlign: align, flex: 1 }}>
           {team?.name || "TBD"}
+          {tournament.format === "club" && team?.club_id && (
+            <div style={{ fontSize: 10, fontWeight: 600, color: "var(--fade)", textTransform: "uppercase", letterSpacing: 0.3 }}>
+              {clubs.find((c) => c.id === team.club_id)?.name}
+            </div>
+          )}
           {canSwap && (
             <button
               onClick={() => beginSwap(m, side)}
@@ -1132,6 +1148,11 @@ export default function Tournament({ session }) {
         ) : matchNumber != null && (
           <div style={{ fontSize: 10, fontWeight: 700, color: "var(--fade)", textTransform: "uppercase", letterSpacing: 0.3, marginBottom: 6 }}>
             Match {matchNumber}
+            {tournament.format === "club" && m.meeting_key && (
+              <span style={{ marginLeft: 6, fontWeight: 600, textTransform: "none", letterSpacing: 0 }}>
+                {"\u00B7 "}{m.meeting_key.startsWith("S") ? `Meeting ${m.meeting_key.slice(1).split(":")[0]}` : "Series"}
+              </span>
+            )}
           </div>
         )}
         <div className="tmatch-teams">
@@ -1281,7 +1302,7 @@ export default function Tournament({ session }) {
                     <div>
                       <div className="name">{t.name}</div>
                       <div className="sub">
-                        {t.format === "round_robin" ? "Round robin" : "Bracket"} &middot; {t.match_type} &middot; {t.status.replace("_", " ")}
+                        {t.format === "round_robin" ? "Round robin" : t.format === "club" ? "Club vs club" : "Bracket"} &middot; {t.match_type} &middot; {t.status.replace("_", " ")}
                       </div>
                     </div>
                   </div>
@@ -1314,7 +1335,22 @@ export default function Tournament({ session }) {
                 <select className="solid-input" value={format} onChange={(e) => setFormat(e.target.value)}>
                   <option value="round_robin">Round robin</option>
                   <option value="single_elim">Single-elimination bracket</option>
+                  <option value="club">Club vs club</option>
                 </select>
+
+                {format === "club" && (
+                  <>
+                    <div className="helper-text">
+                      Two or more clubs compete. Every match is one club's pair against a different club's pair. Each club chooses fixed pairs or rotating partners when you add it.
+                    </div>
+                    <div className="field-label" style={{ marginTop: 14 }}>Winning club is decided by</div>
+                    <select className="solid-input" value={clubRankBy} onChange={(e) => setClubRankBy(e.target.value)}>
+                      <option value="matches">Most match wins (point differential breaks ties)</option>
+                      <option value="meetings">Most club meetings won</option>
+                    </select>
+                    <div className="helper-text">Both are always shown in the standings — you can switch any time.</div>
+                  </>
+                )}
 
                 {format === "round_robin" && (
                   <>
@@ -1450,7 +1486,19 @@ export default function Tournament({ session }) {
               <select className="solid-input" value={format} onChange={(e) => setFormat(e.target.value)} disabled={tournament.status !== "setup"}>
                 <option value="round_robin">Round robin</option>
                 <option value="single_elim">Single-elimination bracket</option>
+                <option value="club">Club vs club</option>
               </select>
+
+              {format === "club" && (
+                <>
+                  <div className="field-label" style={{ marginTop: 14 }}>Winning club is decided by</div>
+                  <select className="solid-input" value={clubRankBy} onChange={(e) => setClubRankBy(e.target.value)}>
+                    <option value="matches">Most match wins (point differential breaks ties)</option>
+                    <option value="meetings">Most club meetings won</option>
+                  </select>
+                  <div className="helper-text">Both are always shown in the standings.</div>
+                </>
+              )}
 
               {format === "round_robin" && (
                 <>
@@ -1575,7 +1623,7 @@ export default function Tournament({ session }) {
           <>
             <div className="event-tabs">
               <button className={`event-tab ${tab === "teams" ? "selected" : ""}`} onClick={() => setTab("teams")}>
-                {tournament.fixed_partners === false ? "Players" : "Teams"} &middot; {tournament.fixed_partners === false ? players.filter((p) => p.active).length : teams.length}
+                {tournament.format === "club" ? "Clubs" : tournament.fixed_partners === false ? "Players" : "Teams"} &middot; {tournament.format === "club" ? clubs.length : tournament.fixed_partners === false ? players.filter((p) => p.active).length : teams.length}
               </button>
               <button className={`event-tab ${tab === "courts" ? "selected" : ""}`} onClick={() => setTab("courts")}>Courts &middot; {courts.length}</button>
               <button className={`event-tab ${tab === "matches" ? "selected" : ""}`} onClick={() => setTab("matches")}>Matches</button>
@@ -1697,7 +1745,11 @@ export default function Tournament({ session }) {
               </div>
             )}
 
-            {tab === "teams" && tournament.fixed_partners !== false && (
+            {tab === "teams" && tournament.format === "club" && (
+              <ClubsPanel tournament={tournament} clubs={clubs} teams={teams} players={players} matches={matches} isHost={isHost} loadAll={loadAll} />
+            )}
+
+            {tab === "teams" && tournament.format !== "club" && tournament.fixed_partners !== false && (
               <div className="body-scroll">
                 {isHost && tournament.status === "setup" && (
                   <form onSubmit={addTeam} style={{ marginBottom: 16 }}>
@@ -1868,6 +1920,13 @@ export default function Tournament({ session }) {
 
             {tab === "matches" && (
               <div className="body-scroll">
+                {tournament.format === "club" && (
+                  <ClubMatchControls
+                    tournament={tournament} clubs={clubs} teams={teams} players={players} matches={matches} courts={courts}
+                    isHost={isHost} loadAll={loadAll} assignCourts={assignCourts}
+                    lastBatch={lastClubBatch} setLastBatch={setLastClubBatch}
+                  />
+                )}
                 {isHost && courts.length > 0 && matches.some((m) => !m.court_id && m.status !== "bye" && m.status !== "completed" && m.team1_id && m.team2_id) && (
                   <div style={{ padding: "14px 20px 0" }}>
                     <button className="btn btn-accent btn-block" onClick={autoAssignMissingCourts}>
@@ -1893,8 +1952,8 @@ export default function Tournament({ session }) {
                     : matches.filter((m) => m.stage === "group");
                   const poolRounds = [...new Set(poolMatches.map((m) => m.round_number))].sort((a, b) => a - b);
 
-                  if (tournament.fixed_partners === false) {
-                    // Open play: no "Round" grouping headers — just every
+                  if (tournament.fixed_partners === false || tournament.format === "club") {
+                    // Open play / club vs club: no "Round" grouping headers — just every
                     // match, in order, numbered sequentially.
                     const sortedMatches = [...poolMatches].sort(
                       (a, b) => a.round_number - b.round_number || a.match_index - b.match_index
@@ -2034,7 +2093,9 @@ export default function Tournament({ session }) {
                     </div>
                   );
                 })()}
-                {tournament.fixed_partners === false ? (
+                {tournament.format === "club" ? (
+                  <ClubStandings tournament={tournament} clubs={clubs} teams={teams} players={players} matches={matches} isHost={isHost} loadAll={loadAll} />
+                ) : tournament.fixed_partners === false ? (
                   (tournament.num_pools > 1
                     ? [...new Set(players.map((p) => p.pool_number))].sort((a, b) => a - b)
                     : [null]
