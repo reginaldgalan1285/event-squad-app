@@ -2,7 +2,7 @@ import { useEffect, useState, useCallback } from "react";
 import { useParams, useNavigate, useSearchParams } from "react-router-dom";
 import { ArrowLeft, Plus, Trophy, Play, X, Pencil, Check, Download } from "lucide-react";
 import { supabase } from "../supabaseClient";
-import { generateRoundRobin, buildBracketSkeleton, computeStandings, roundLabel, generateBestOpenPlayRound, computePlayerStandings, buildOpenPlayHistory, planCourtAssignments, interleaveByPool } from "../lib/tournament";
+import { generateRoundRobin, buildBracketSkeleton, computeStandings, roundLabel, generateBestOpenPlayRound, computePlayerStandings, buildOpenPlayHistory, planCourtAssignments, interleaveByPool, lockedPairsFrom } from "../lib/tournament";
 import jsPDF from "jspdf";
 import { ClubsPanel, ClubMatchControls, ClubStandings } from "./ClubPanels";
 
@@ -458,7 +458,27 @@ export default function Tournament({ session }) {
   // Soft-remove only — a hard delete would cascade and destroy the
   // match history of every round this person already played.
   async function removePlayer(id) {
-    await supabase.from("tournament_players").update({ active: false }).eq("id", id);
+    await supabase.from("tournament_players").update({ active: false, fixed_partner_id: null }).eq("id", id);
+    await supabase.from("tournament_players").update({ fixed_partner_id: null }).eq("fixed_partner_id", id);
+    await loadAll();
+  }
+
+  // Fixed partners: link two players so they always partner each other
+  // (stored on both). Changing either one first frees their old partner.
+  async function setFixedPartner(playerId, partnerId) {
+    const ids = [playerId, partnerId];
+    await supabase.from("tournament_players").update({ fixed_partner_id: null }).in("id", ids);
+    await supabase.from("tournament_players").update({ fixed_partner_id: null }).in("fixed_partner_id", ids);
+    await supabase.from("tournament_players").update({ fixed_partner_id: partnerId }).eq("id", playerId);
+    await supabase.from("tournament_players").update({ fixed_partner_id: playerId }).eq("id", partnerId);
+    await loadAll();
+  }
+
+  // Back to rotating partners for both players.
+  async function clearFixedPartner(playerId) {
+    const p = players.find((x) => x.id === playerId);
+    const ids = [playerId, p?.fixed_partner_id].filter(Boolean);
+    await supabase.from("tournament_players").update({ fixed_partner_id: null }).in("id", ids);
     await loadAll();
   }
 
@@ -701,6 +721,7 @@ export default function Tournament({ session }) {
           requireMixedForWomen: !!tournament.require_mixed_doubles,
           groupWomensDoubles: !!tournament.group_womens_doubles,
           catchUp,
+          lockedPairs: lockedPairsFrom(poolPlayers, (pl) => pl.fixed_partner_id),
         });
         // Safety cap — generateOpenPlayRound should already produce at
         // most matchesForThisPool matches from a pool sized exactly for
@@ -1695,6 +1716,38 @@ export default function Tournament({ session }) {
                       <div>
                         <div className="name">{p.name}{!p.active && " (removed)"}</div>
                         <div className="sub">{[p.gender, p.level].filter(Boolean).join(" \u00B7 ") || "No gender/level set"}</div>
+                        {p.active && tournament.match_type === "doubles" && (() => {
+                          const partner = p.fixed_partner_id ? players.find((x) => x.id === p.fixed_partner_id && x.active) : null;
+                          if (partner) {
+                            return (
+                              <div style={{ marginTop: 6, fontSize: 12, fontWeight: 700, color: "var(--green)" }}>
+                                {"\uD83D\uDD12"} Fixed partner: {partner.name}
+                                {isHost && (
+                                  <button
+                                    onClick={() => clearFixedPartner(p.id)}
+                                    style={{ marginLeft: 8, background: "none", border: "1px solid var(--line)", borderRadius: 8, padding: "2px 8px", fontSize: 11, fontWeight: 700, color: "var(--coral)", cursor: "pointer" }}
+                                  >
+                                    Rotate again
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          }
+                          if (!isHost) return null;
+                          const options = players.filter((x) => x.active && x.id !== p.id && x.pool_number === p.pool_number);
+                          if (options.length === 0) return null;
+                          return (
+                            <select
+                              className="solid-input" style={{ marginTop: 6, padding: "4px 8px", fontSize: 12, height: "auto" }}
+                              value="" onChange={(e) => e.target.value && setFixedPartner(p.id, e.target.value)}
+                            >
+                              <option value="">Rotating partners — set fixed partner...</option>
+                              {options.map((x) => (
+                                <option key={x.id} value={x.id}>{x.name}{x.fixed_partner_id ? " (currently paired — will re-pair)" : ""}</option>
+                              ))}
+                            </select>
+                          );
+                        })()}
                       </div>
                       {isHost && p.active && (
                         <button className="icon-btn" style={{ color: "var(--coral)" }} onClick={() => removePlayer(p.id)}><X size={15} /></button>

@@ -850,3 +850,11 @@ alter table tournament_players add column if not exists club_id uuid references 
 alter table tournament_matches add column if not exists meeting_key text;
 
 create index if not exists idx_tclubs_tournament on tournament_clubs(tournament_id);
+
+-- ============================================================
+-- Open play: fixed (locked) partners. Two players can be linked so they
+-- always partner each other while everyone else rotates; unlink them to
+-- rotate again. Stored on BOTH players (each points at the other).
+-- RUN ONCE IN THE SUPABASE SQL EDITOR.
+-- ============================================================
+alter table tournament_players add column if not exists fixed_partner_id uuid references tournament_players(id) on delete set null;

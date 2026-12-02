@@ -254,7 +254,11 @@ function selectRoundPool(rankedPlayers, activeCount, genderMode, matchType) {
 // preferences: forced mixed (never two women together, unless no man
 // is left this round), or grouped (prefer another woman as partner,
 // then prefer matching two women's teams against each other).
-function generateOpenPlayRound({ players, matchType, gamesPlayed, pastPartners, pastOpponents, genderById = {}, requireMixedForWomen = false, groupWomensDoubles = false, maxAttempts = 300 }) {
+function generateOpenPlayRound({ players, matchType, gamesPlayed, pastPartners, pastOpponents, genderById = {}, requireMixedForWomen = false, groupWomensDoubles = false, maxAttempts = 300, fixedTeams = [] }) {
+  // Locked partners ("fixed pairs" inside an open play): kept together as a
+  // ready-made team; everyone else still rotates around them.
+  const fixed = fixedTeams.filter((t) => players.includes(t[0]) && players.includes(t[1]));
+  const fixedKeys = new Set(fixed.map((t) => pairKey(t[0], t[1])));
   const sorted = [...players].sort((a, b) => (gamesPlayed[a] || 0) - (gamesPlayed[b] || 0));
   const isWoman = (p) => genderById[p] === "women";
   const isWomensTeam = (team) => team.length > 0 && team.every(isWoman);
@@ -297,7 +301,7 @@ function generateOpenPlayRound({ players, matchType, gamesPlayed, pastPartners, 
     return a;
   }
 
-  function attemptDoubles(order) {
+  function attemptDoubles(order, shuffleTeams) {
     // When mixed doubles is required, women must be matched with partners
     // BEFORE men start pairing off with each other — otherwise men can
     // greedily exhaust each other first, leaving no man available by the
@@ -307,7 +311,7 @@ function generateOpenPlayRound({ players, matchType, gamesPlayed, pastPartners, 
       partneringOrder = [...order.filter(isWoman), ...order.filter((p) => !isWoman(p))];
     }
 
-    const usedForPartner = new Set(), partnerships = [];
+    const usedForPartner = new Set(fixed.flat()), partnerships = fixed.map((t) => [t[0], t[1]]);
     for (const p of partneringOrder) {
       if (usedForPartner.has(p)) continue;
       const candidates = partneringOrder.filter((o) => o !== p && !usedForPartner.has(o));
@@ -317,6 +321,13 @@ function generateOpenPlayRound({ players, matchType, gamesPlayed, pastPartners, 
       if (partner) { usedForPartner.add(p); usedForPartner.add(partner); partnerships.push([p, partner]); }
     }
 
+    if (shuffleTeams && fixed.length > 0) {
+      // Vary which teams meet, so locked teams don't always draw the same opponents.
+      for (let i = partnerships.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        const tmp = partnerships[i]; partnerships[i] = partnerships[j]; partnerships[j] = tmp;
+      }
+    }
     let teamPool = [...partnerships], matches = [];
     while (teamPool.length >= 2) {
       const teamA = teamPool.shift();
@@ -344,8 +355,9 @@ function generateOpenPlayRound({ players, matchType, gamesPlayed, pastPartners, 
     let repeatPartners = 0, repeatOpponents = 0, violations = 0;
     for (const m of matches) {
       for (const team of [m.team1, m.team2]) {
-        if (team.length === 2 && pastPartners.has(pairKey(team[0], team[1]))) repeatPartners++;
-        if (requireMixedForWomen && team.length === 2 && team.every(isWoman)) violations++;
+        const isLocked = team.length === 2 && fixedKeys.has(pairKey(team[0], team[1]));
+        if (!isLocked && team.length === 2 && pastPartners.has(pairKey(team[0], team[1]))) repeatPartners++;
+        if (!isLocked && requireMixedForWomen && team.length === 2 && team.every(isWoman)) violations++;
       }
       m.team1.forEach((a) => m.team2.forEach((b) => { if (pastOpponents.has(pairKey(a, b))) repeatOpponents++; }));
       if (groupWomensDoubles && (isWomensTeam(m.team1) !== isWomensTeam(m.team2))) violations++;
@@ -357,7 +369,7 @@ function generateOpenPlayRound({ players, matchType, gamesPlayed, pastPartners, 
   let best = attemptDoubles(sorted);
   const MAX_ATTEMPTS = maxAttempts;
   for (let attempt = 1; attempt < MAX_ATTEMPTS && best.score > 0; attempt++) {
-    const result = attemptDoubles(shuffled(sorted));
+    const result = attemptDoubles(shuffled(sorted), true);
     if (result.matches.length < best.matches.length) continue; // never trade away matches for fewer repeats
     if (result.score < best.score || result.matches.length > best.matches.length) best = result;
   }
@@ -376,7 +388,44 @@ function generateOpenPlayRound({ players, matchType, gamesPlayed, pastPartners, 
 // Players with fewer games than the cutoff still ALWAYS play (fairness is
 // untouched); only players tied at the same games-played count are shuffled,
 // so the combination of tied players giving the fewest repeats wins.
-function generateBestOpenPlayRound({ rankedPlayers, activeCount, genderMode, matchType, gamesPlayed, pastPartners, pastOpponents, genderById = {}, requireMixedForWomen = false, groupWomensDoubles = false, outerAttempts = 30, catchUp = true }) {
+// Locked partners must always take the court together. After the normal fair
+// selection, pull in the partner of anyone chosen, then trim back to the slot
+// count by benching the LOWEST-priority free players first (and only then a
+// whole locked pair) — so people who've played the fewest games still play.
+function completeLockedPairs(pool, rankedPlayers, count, lockedPairs) {
+  const partnerOf = new Map();
+  lockedPairs.forEach((t) => { partnerOf.set(t[0], t[1]); partnerOf.set(t[1], t[0]); });
+  if (partnerOf.size === 0) return pool;
+  const rank = new Map(rankedPlayers.map((p, i) => [p.id, i]));
+  const chosen = new Set(pool);
+  pool.forEach((id) => { const q = partnerOf.get(id); if (q !== undefined && rank.has(q)) chosen.add(q); });
+  let arr = [...chosen].sort((x, y) => rank.get(x) - rank.get(y));
+  while (arr.length > count) {
+    let idx = -1;
+    for (let i = arr.length - 1; i >= 0; i--) if (!partnerOf.has(arr[i])) { idx = i; break; }
+    if (idx >= 0) arr.splice(idx, 1);
+    else {
+      const last = arr[arr.length - 1], q = partnerOf.get(last);
+      arr = arr.filter((x) => x !== last && x !== q);
+    }
+  }
+  return arr;
+}
+
+// Clean list of [a, b] locked pairs: both active, both present, pointing at each other.
+function lockedPairsOf(players) {
+  const byId = new Map(players.filter((p) => p.active).map((p) => [p.id, p]));
+  const seen = new Set(), out = [];
+  byId.forEach((p) => {
+    const q = p.fixedPartnerId;
+    if (!q || !byId.has(q) || seen.has(p.id) || seen.has(q)) return;
+    if (byId.get(q).fixedPartnerId !== p.id) return;
+    seen.add(p.id); seen.add(q); out.push([p.id, q]);
+  });
+  return out;
+}
+
+function generateBestOpenPlayRound({ rankedPlayers, activeCount, genderMode, matchType, gamesPlayed, pastPartners, pastOpponents, genderById = {}, requireMixedForWomen = false, groupWomensDoubles = false, outerAttempts = 30, catchUp = true, lockedPairs = [] }) {
   function tieShuffledOrder() {
     const groups = new Map();
     for (const p of rankedPlayers) {
@@ -399,12 +448,13 @@ function generateBestOpenPlayRound({ rankedPlayers, activeCount, genderMode, mat
   // it never puts someone with more games on court just to include a woman.
   // When fairness itself dictates an all-male pair (e.g. few women, or the
   // women are ahead on games), every candidate has it and nothing changes.
+  const lockedKeys = new Set(lockedPairs.map((t) => pairKey(t[0], t[1])));
   function malePairPenalty(matches) {
     if (genderMode !== "mixed") return 0;
     let n = 0;
     for (const m of matches) {
       for (const team of [m.team1, m.team2]) {
-        if (team.length === 2 && !team.some((id) => genderById[id] === "women")) n++;
+        if (team.length === 2 && !lockedKeys.has(pairKey(team[0], team[1])) && !team.some((id) => genderById[id] === "women")) n++;
       }
     }
     return n * 5000;
@@ -414,9 +464,10 @@ function generateBestOpenPlayRound({ rankedPlayers, activeCount, genderMode, mat
     let best = null;
     for (let attempt = 0; attempt < outerAttempts; attempt++) {
       const order = attempt === 0 ? rankedPlayers : tieShuffledOrder();
-      const pool = selectRoundPool(order, count, genderMode, matchType);
+      let pool = selectRoundPool(order, count, genderMode, matchType);
+      if (matchType === "doubles" && lockedPairs.length > 0) pool = completeLockedPairs(pool, order, count, lockedPairs);
       if (pool.length < (matchType === "doubles" ? 4 : 2)) continue;
-      const result = generateOpenPlayRound({ players: pool, matchType, gamesPlayed, pastPartners, pastOpponents, genderById, requireMixedForWomen, groupWomensDoubles, maxAttempts: 40 });
+      const result = generateOpenPlayRound({ players: pool, matchType, gamesPlayed, pastPartners, pastOpponents, genderById, requireMixedForWomen, groupWomensDoubles, maxAttempts: 40, fixedTeams: matchType === "doubles" ? lockedPairs : [] });
       const score = (result.score == null ? 0 : result.score) + malePairPenalty(result.matches);
       if (!best || result.matches.length > best.matches.length || (result.matches.length === best.matches.length && score < best.score)) {
         best = Object.assign({}, result, { score, pool });
@@ -1232,7 +1283,24 @@ function forgiveCatchUpDeficits(t) {
 }
 function removePlayer(t, id) {
   const p = t.players.find((x) => x.id === id);
-  if (p) p.active = false;
+  if (p) { p.active = false; p.fixedPartnerId = null; }
+  t.players.forEach((x) => { if (x.fixedPartnerId === id) x.fixedPartnerId = null; });
+  saveStore(); render();
+}
+// Fixed partners: link two players so they always partner each other (stored
+// on both). Changing either one first frees their old partner.
+function setFixedPartner(t, id, partnerId) {
+  t.players.forEach((x) => { if (x.id === id || x.id === partnerId || x.fixedPartnerId === id || x.fixedPartnerId === partnerId) x.fixedPartnerId = null; });
+  const a = t.players.find((x) => x.id === id), b = t.players.find((x) => x.id === partnerId);
+  if (a && b) { a.fixedPartnerId = b.id; b.fixedPartnerId = a.id; }
+  saveStore(); render();
+}
+// Back to rotating partners for both players.
+function clearFixedPartner(t, id) {
+  const a = t.players.find((x) => x.id === id);
+  const q = a && a.fixedPartnerId;
+  if (a) a.fixedPartnerId = null;
+  t.players.forEach((x) => { if (x.id === q) x.fixedPartnerId = null; });
   saveStore(); render();
 }
 
@@ -1286,7 +1354,7 @@ function generateOpenPlayRounds(t, numMatchesRequested) {
       gamesPlayed: effectiveGames,
       pastPartners: history.pastPartners, pastOpponents: history.pastOpponents,
       genderById, requireMixedForWomen: !!t.requireMixedDoubles, groupWomensDoubles: !!t.groupWomensDoubles,
-      catchUp,
+      catchUp, lockedPairs: lockedPairsOf(activePlayers),
     });
     // Safety cap — generateOpenPlayRound should already produce at most
     // matchesThisRound matches from a pool sized exactly for that, but
@@ -1889,6 +1957,16 @@ function renderTeamsTab(t) {
   return out;
 }
 
+function fixedPartnerControl(t, p) {
+  const partner = p.fixedPartnerId ? t.players.find((x) => x.id === p.fixedPartnerId && x.active) : null;
+  if (partner) {
+    return `<div style="margin-top:6px; font-size:12px; font-weight:700; color:var(--green);">&#128274; Fixed partner: ${esc(partner.name)} <button class="x-btn" style="font-size:11px; border:1px solid var(--line); border-radius:8px; padding:2px 8px; color:var(--coral);" data-action="clear-fixed-partner" data-id="${p.id}">Rotate again</button></div>`;
+  }
+  const options = t.players.filter((x) => x.active && x.id !== p.id);
+  if (options.length === 0) return "";
+  return `<select style="margin-top:6px; padding:4px 8px; font-size:12px;" data-role="fixed-partner" data-id="${p.id}"><option value="">Rotating partners — set fixed partner...</option>${options.map((x) => `<option value="${x.id}">${esc(x.name)}${x.fixedPartnerId ? " (currently paired — will re-pair)" : ""}</option>`).join("")}</select>`;
+}
+
 function renderPlayersTab(t) {
   let out = h`<div class="card">
     <div class="field-label">Player name</div><input type="text" id="pl-name" />
@@ -1903,6 +1981,7 @@ function renderPlayersTab(t) {
     out += h`<div class="card row-between" style="${p.active ? "" : "opacity:.5"}">
       <div><div class="name">${esc(p.name)}${!p.active ? " (removed)" : ""}</div>
         <div class="sub">${[p.gender, p.level].filter(Boolean).map(esc).join(" &middot; ") || "No gender/level set"}</div>
+        ${p.active && t.matchType === "doubles" ? fixedPartnerControl(t, p) : ""}
       </div>
       ${p.active ? `<button class="x-btn" data-action="remove-player" data-id="${p.id}">&times;</button>` : ""}
     </div>`;
@@ -2424,6 +2503,7 @@ document.addEventListener("click", (e) => {
     if (!name) return;
     addPlayer(t, { name, gender: document.getElementById("pl-gender").value, level: document.getElementById("pl-level").value.trim() });
   }
+  else if (action === "clear-fixed-partner") { clearFixedPartner(t, el.dataset.id); }
   else if (action === "set-status") { t.status = el.dataset.status; saveStore(); render(); }
   else if (action === "remove-player") { removePlayer(t, el.dataset.id); }
   else if (action === "add-club") {
@@ -2498,6 +2578,9 @@ document.addEventListener("change", (e) => {
   if (e.target.dataset.action === "set-court") {
     const t = activeT();
     assignCourtManually(t, t.matches.find((m) => m.id === e.target.dataset.id), e.target.value);
+  }
+  else if (e.target.dataset.role === "fixed-partner") {
+    if (e.target.value) setFixedPartner(activeT(), e.target.dataset.id, e.target.value);
   }
   else if (e.target.dataset.role === "swap-p1" || e.target.dataset.role === "swap-p2") {
     ui.swapDraft[e.target.dataset.role === "swap-p1" ? "p1" : "p2"] = e.target.value;
